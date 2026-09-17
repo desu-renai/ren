@@ -107,7 +107,11 @@ fn git_write_tree(tree: &Path, object_format: &str) -> String {
 /// target, and the ordering edge that separates Git from NAR: `sub` is a
 /// directory, so Git sorts it after `sub-dir` and `sub.txt` while NAR sorts
 /// it first.
-fn populated_fixture(root: &Path) {
+///
+/// Returns whether the non UTF-8 entries exist: APFS on macOS refuses such
+/// names with `EILSEQ`, and the fixture then leaves both of them out so the
+/// borrowed twin from [`populated_node`] still matches.
+fn populated_fixture(root: &Path) -> bool {
     fs::create_dir_all(root.join("sub/deeper")).unwrap();
     fs::create_dir_all(root.join("sub-dir")).unwrap();
     fs::write(root.join("hello.txt"), "hello world\n").unwrap();
@@ -117,13 +121,24 @@ fn populated_fixture(root: &Path) {
     fs::write(root.join("sub.txt"), "not a directory\n").unwrap();
     fs::write(root.join("run.sh"), "#!/bin/sh\necho hi\n").unwrap();
     fs::set_permissions(root.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(root.join(OsStr::from_bytes(WEIRD_NAME)), "weird\n").unwrap();
     std::os::unix::fs::symlink("hello.txt", root.join("link")).unwrap();
+    match fs::write(root.join(OsStr::from_bytes(WEIRD_NAME)), "weird\n") {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
+            eprintln!("filesystem rejects non UTF-8 names; leaving them out");
+            return false;
+        }
+        Err(error) => panic!("creating the non UTF-8 name: {error}"),
+    }
     std::os::unix::fs::symlink(OsStr::from_bytes(WEIRD_TARGET), root.join("weird-link")).unwrap();
+    true
 }
 
-/// The same tree as a borrowed NAR-ordered node.
-fn populated_node() -> Node<'static> {
+/// The same tree as a borrowed NAR-ordered node, with or without the non
+/// UTF-8 entries to mirror what [`populated_fixture`] could create. The
+/// children are leaked so the borrowed tree is `'static`, like the constant
+/// parts; the test process reclaims them.
+fn populated_node(non_utf8: bool) -> Node<'static> {
     const DEEPER: &[NamedNode<'static>] = &[NamedNode {
         name: b"file",
         node: Node::Regular {
@@ -142,7 +157,7 @@ fn populated_node() -> Node<'static> {
             contents: b"g\n",
         },
     }];
-    const ROOT: &[NamedNode<'static>] = &[
+    let mut root = vec![
         NamedNode {
             name: b"empty",
             node: Node::Regular {
@@ -185,38 +200,40 @@ fn populated_node() -> Node<'static> {
                 contents: b"not a directory\n",
             },
         },
+    ];
+    if non_utf8 {
         // NAR order is bytewise, and 0xff sorts after `l`.
-        NamedNode {
+        root.push(NamedNode {
             name: b"weird-link",
             node: Node::Symlink {
                 target: WEIRD_TARGET,
             },
-        },
-        NamedNode {
+        });
+        root.push(NamedNode {
             name: WEIRD_NAME,
             node: Node::Regular {
                 executable: false,
                 contents: b"weird\n",
             },
-        },
-    ];
-    Node::Directory(ROOT)
+        });
+    }
+    Node::Directory(Box::leak(root.into_boxed_slice()))
 }
 
 #[test]
 fn borrowed_tree_and_filesystem_agree() {
     let dir = tempfile::tempdir().unwrap();
-    populated_fixture(dir.path());
+    let node = populated_node(populated_fixture(dir.path()));
     // The borrowed twin must be a valid NAR tree, in NAR order, so that the
     // comparison proves the Git re-sort rather than relying on it.
-    let _ = nix_archive::nar::hash_tree(&populated_node()).expect("fixture is in NAR order");
+    let _ = nix_archive::nar::hash_tree(&node).expect("fixture is in NAR order");
     let from_path = hash_path::<Sha1>(dir.path()).unwrap();
-    let from_node = hash_node::<Sha1>(&populated_node()).unwrap();
+    let from_node = hash_node::<Sha1>(&node).unwrap();
     assert_eq!(from_path, from_node);
     assert_eq!(from_path.mode, Mode::Directory);
 
     let from_path = hash_path::<Sha256>(dir.path()).unwrap();
-    let from_node = hash_node::<Sha256>(&populated_node()).unwrap();
+    let from_node = hash_node::<Sha256>(&node).unwrap();
     assert_eq!(from_path, from_node);
 }
 
@@ -245,7 +262,7 @@ fn matches_nix_hash_path_mode_git() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    populated_fixture(dir.path());
+    let non_utf8 = populated_fixture(dir.path());
     // Nix hashes empty directories as empty trees, which Git never tracks.
     fs::create_dir(dir.path().join("sub/empty-dir")).unwrap();
 
@@ -258,10 +275,11 @@ fn matches_nix_hash_path_mode_git() {
     }
 
     // Standalone roots of every kind.
+    let symlink = if non_utf8 { "weird-link" } else { "link" };
     let cases: [(&str, Mode); 4] = [
         ("hello.txt", Mode::Regular),
         ("run.sh", Mode::Executable),
-        ("weird-link", Mode::Symlink),
+        (symlink, Mode::Symlink),
         ("sub", Mode::Directory),
     ];
     for (name, mode) in cases {
