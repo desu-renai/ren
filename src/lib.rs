@@ -2,6 +2,7 @@
 
 mod dec;
 mod encoder;
+pub mod git;
 mod refscan;
 #[cfg(unix)]
 mod restore;

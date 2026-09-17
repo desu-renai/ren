@@ -7,6 +7,13 @@ The format is based on [Keep a Changelog], and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Add the `git` module for Nix's `git` file ingestion method: blob and tree
+  object encoding, Git-order tree entry sorting, hashing generic over
+  `digest::Digest`, parsing of blob and tree objects, `hash_node` for borrowed
+  NAR trees, and Unix `hash_path` matching `nix hash path --mode git`.
+
 ## [0.5.0] - 2026-09-04
 
 ### Added

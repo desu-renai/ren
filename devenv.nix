@@ -3,6 +3,7 @@
 {
   languages.rust.enable = true;
 
-  # Used as the live differential oracle by the compatibility tests.
-  packages = [ pkgs.nix ];
+  # Used as the live differential oracles by the compatibility tests: Nix for
+  # NAR and Git object hashing, Git for the Git objects themselves.
+  packages = [ pkgs.nix pkgs.git ];
 }

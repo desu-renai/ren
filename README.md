@@ -3,11 +3,13 @@
 Byte-safe encoding, decoding, hashing, and restoration for Nix archive
 formats, without linking to Nix.
 
-The crate currently implements the Nix Archive format under
-`nix_archive::nar`. Its wire APIs preserve NAR names, symlink targets, and file
+The crate implements the Nix Archive format under `nix_archive::nar` and
+Nix's Git object hashing, the `git` file ingestion method, under
+`nix_archive::git`. The wire APIs preserve names, symlink targets, and file
 contents as raw bytes. Filesystem encoding works on Unix and Windows; Windows
 paths and symlink targets must be UTF-8, and regular files are non-executable,
-matching Nix's Windows stat behavior. Filesystem restoration is Unix-only.
+matching Nix's Windows stat behavior. Filesystem restoration and Git hashing
+of filesystem paths are Unix-only.
 
 ## Highlights
 
@@ -17,6 +19,7 @@ matching Nix's Windows stat behavior. Filesystem restoration is Unix-only.
 - Allocation-free borrowed-tree encoding and SHA-256 hashing.
 - Streaming filesystem encoding: file payloads are never materialized.
 - Streaming Nix-compatible reference scanning with reusable candidate sets.
+- Git blob and tree hashing compatible with `nix hash path --mode git`, generic over the digest.
 - Descriptor-relative Unix filesystem traversal and restoration resist symlink swaps.
 - Post-order collecting decoder for content-addressed tree ingestion.
 - Nix-compatible macOS case-collision restoration and re-encoding.
@@ -279,6 +282,38 @@ returns a `Write` decorator. It scans only bytes successfully accepted by the
 inner writer, retains a fixed 31-byte boundary tail, and allocates nothing
 while processing chunks.
 
+## Hash as Git objects
+
+Nix's `git` ingestion method, behind the `git-hashing` experimental feature,
+hashes a tree the way Git does: files and symlink targets become blobs,
+directories become trees, and a fixed-output derivation with
+`outputHashMode = "git"` or a fetcher's `treeHash` is checked against the
+result. `nix_archive::git` produces the same objects and hashes, generic over
+any [`digest::Digest`](https://docs.rs/digest); Nix accepts SHA-1 and SHA-256.
+
+```rust,no_run
+use std::path::Path;
+use nix_archive::git::{hash_path, Mode};
+use sha2::Sha256;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Equivalent to `nix hash path --mode git --algo sha256 ./result`.
+    let hashed = hash_path::<Sha256>(Path::new("./result"))?;
+    assert_eq!(hashed.mode, Mode::Directory);
+    println!("{:x}", hashed.hash);
+    Ok(())
+}
+```
+
+`hash_node` does the same for a borrowed `nar::Node` tree. Both re-sort each
+directory into Git order, which is not NAR order: Git compares a directory
+name as though it ended in `/`, so `sub-dir` precedes a directory named `sub`.
+`compare_names` and `sort_entries` expose that rule for callers who build
+trees from their own storage, and `encode_tree`, `hash_tree`, `encode_blob`,
+`hash_blob`, and the streaming `BlobWriter` work on entries and payloads you
+already hold. `parse_object`, `tree_entries`, and `decode_tree` read objects
+back, given the hash length the tree was written with.
+
 ## Restore and the macOS case hack
 
 ```rust
@@ -350,6 +385,9 @@ The `nix-archive` command exposes the same choice as `--case-hack
 | `encode_path` / `hash_path` | Allocates directory metadata; streams file payloads |
 | `ReferencePattern` | Allocates candidate lookup state once; clones share it |
 | `ReferenceScanner` / `ReferenceWriter` | Allocates match state at construction; no allocations while scanning |
+| `git::encode_tree` / `git::hash_tree` / `git::hash_blob` | Zero allocations with an allocation-free writer |
+| `git::hash_node` / `git::hash_path` | Allocates per-directory child hashes for Git-order sorting; streams file payloads |
+| `git::decode_tree` | Allocates the entry vector; names and hashes remain borrowed |
 | `restore` | Allocates the directory stack, plus per-directory collision state when the case hack is on; payloads are never copied |
 | `restore_reader` | Payload-independent; the same, plus `decode_events_reader`'s buffers |
 
@@ -359,12 +397,15 @@ inferred from bounded memory use.
 ## Correctness and testing
 
 The repository includes a standalone `devenv.nix` and lock file providing the
-Rust toolchain and `nix-store` differential oracle.
+Rust toolchain and the `nix` and `git` differential oracles.
 
 The test suite includes:
 
 - offline byte-for-byte NAR goldens;
 - differential checks against `nix-store --dump` when Nix is available;
+- differential checks of Git object hashing against `nix hash path --mode git`
+  and `git write-tree` in both SHA-1 and SHA-256, plus well-known Git hashes
+  offline, tree-order validation, and parse rejection cases;
 - strict token/tag ordering and 8-byte alignment-boundary matrices;
 - a fixed complex-tree golden covering decode, restore, re-encode, size, and hash;
 - arbitrary-input no-panic and generated-filesystem round-trip properties;
@@ -381,7 +422,7 @@ The test suite includes:
 - an Antithesis SDK workload comparing randomized payloads, candidate sets, and chunking against an independent naive oracle;
 - empty patterns, invalid alphabets, writer failures, case-hack modes, and 32 MiB bounded-memory scanning;
 - macOS case-hack round trips and both collision failure modes;
-- exact zero-allocation assertions for borrowed decoding, encoding, hashing, and scanning;
+- exact zero-allocation assertions for borrowed decoding, encoding, hashing, scanning, and Git object encoding;
 - incremental encoding parity, event validation, exact payload sizes, writer
   poisoning, and `Send` across an async suspension.
 
@@ -465,8 +506,10 @@ devenv shell -- cargo bench --bench nar
 
 ## Scope
 
-Only NAR is implemented today. Additional Nix archive formats can be added as
-new modules without changing the `nix-archive` package name.
+NAR and Git object hashing are implemented, mirroring Nix's own file
+ingestion methods. Git commits and tags are out of scope: Nix never produces
+them. Additional Nix serialization formats can be added as new modules without
+changing the `nix-archive` package name.
 
 ## License
 

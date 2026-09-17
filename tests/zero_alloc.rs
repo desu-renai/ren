@@ -161,4 +161,48 @@ fn borrowed_tree_encoding_hashing_and_event_decoding_allocate_nothing() {
 
     assert_eq!(scanning_allocations, 0, "reference scanning allocated");
     assert_eq!(scanner.matches().next(), Some(0));
+
+    git_objects_allocate_nothing();
+}
+
+fn git_objects_allocate_nothing() {
+    use nix_archive::git::{
+        encode_blob, encode_tree as encode_git_tree, hash_blob, hash_tree as hash_git_tree, Mode,
+        TreeEntry, SHA1_LENGTH,
+    };
+    use sha2::Sha256;
+
+    let blob = [7u8; SHA1_LENGTH];
+    let tree = [9u8; SHA1_LENGTH];
+    let entries = [
+        TreeEntry {
+            name: b"a",
+            mode: Mode::Regular,
+            hash: &blob,
+        },
+        TreeEntry {
+            name: b"dir",
+            mode: Mode::Directory,
+            hash: &tree,
+        },
+        TreeEntry {
+            name: b"link",
+            mode: Mode::Symlink,
+            hash: &blob,
+        },
+    ];
+    let mut sink = FixedSink::new();
+
+    reset_allocations();
+    let writer: &mut dyn Write = &mut sink;
+    encode_git_tree(writer, &entries).unwrap();
+    encode_blob(writer, b"hello").unwrap();
+    assert_eq!(allocation_calls(), 0, "Git object encoding allocated");
+
+    reset_allocations();
+    let tree_hash = hash_git_tree::<Sha256>(&entries).unwrap();
+    let blob_hash = hash_blob::<Sha256>(b"hello");
+    assert_eq!(allocation_calls(), 0, "Git object hashing allocated");
+    assert_ne!(tree_hash, blob_hash);
+    assert!(sink.written().starts_with(b"tree "));
 }
