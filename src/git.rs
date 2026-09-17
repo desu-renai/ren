@@ -170,18 +170,18 @@ impl Mode {
         }
     }
 
+    /// The mode for its exact tree entry text. Only the canonical spellings
+    /// are accepted, as in Nix: a zero-padded `040000` would re-encode to a
+    /// different object, so parsing and encoding stay inverses.
     fn from_octal(text: &[u8]) -> Option<Self> {
-        if text.is_empty() || text.len() > 6 {
-            return None;
-        }
-        let mut raw: u32 = 0;
-        for &byte in text {
-            if !(b'0'..=b'7').contains(&byte) {
-                return None;
-            }
-            raw = (raw << 3) | u32::from(byte - b'0');
-        }
-        Self::from_raw(raw)
+        [
+            Self::Regular,
+            Self::Executable,
+            Self::Symlink,
+            Self::Directory,
+        ]
+        .into_iter()
+        .find(|mode| mode.octal().as_bytes() == text)
     }
 }
 
@@ -282,6 +282,25 @@ fn validate_tree(entries: &[TreeEntry<'_>]) -> Result<u64, Error> {
                 describe_bytes(entry.name),
                 describe_bytes(previous.name),
             ));
+        }
+    }
+    // Git order sorts a directory `a` as `a/`, so a file `a` and a directory
+    // `a` need not be adjacent: `a-b` sorts between them. Everything between
+    // the two extends `a`, so scanning back from the directory over entries
+    // that start with its name reaches the file, or stops. Git's fsck rejects
+    // such a pair as duplicate entries, and so does this.
+    for (index, entry) in entries.iter().enumerate() {
+        if !entry.mode.is_directory() {
+            continue;
+        }
+        let earlier = entries[..index]
+            .iter()
+            .rev()
+            .take_while(|earlier| earlier.name.starts_with(entry.name));
+        for earlier in earlier {
+            if earlier.name == entry.name {
+                return Err(Error::DuplicateName(describe_bytes(entry.name)));
+            }
         }
     }
     Ok(body)
@@ -728,7 +747,11 @@ mod tests {
     fn mode_text_matches_git() {
         assert_eq!(Mode::Directory.octal(), "40000");
         assert_eq!(Mode::from_octal(b"40000"), Some(Mode::Directory));
-        assert_eq!(Mode::from_octal(b"040000"), Some(Mode::Directory));
+        assert_eq!(
+            Mode::from_octal(b"040000"),
+            None,
+            "zero padding is not canonical"
+        );
         assert_eq!(Mode::from_octal(b"100644"), Some(Mode::Regular));
         assert_eq!(Mode::from_octal(b"160000"), None);
         assert_eq!(Mode::from_octal(b""), None);
@@ -822,6 +845,30 @@ mod tests {
             ),
             Err(Error::DuplicateName(_))
         ));
+        // In Git order `a-b` sorts between file `a` and directory `a/`, so
+        // the duplicate pair is not adjacent. `git fsck` rejects this tree.
+        assert!(matches!(
+            encode_tree(
+                &mut sink,
+                &[
+                    entry(b"a", Mode::Regular),
+                    entry(b"a-b", Mode::Regular),
+                    entry(b"a", Mode::Directory)
+                ]
+            ),
+            Err(Error::DuplicateName(_))
+        ));
+        // The same shape with a distinct directory name is a valid tree.
+        encode_tree(
+            &mut sink,
+            &[
+                entry(b"a", Mode::Regular),
+                entry(b"a-b", Mode::Regular),
+                entry(b"ab", Mode::Directory),
+            ],
+        )
+        .unwrap();
+        sink.clear();
         let short = [0u8; 19];
         assert!(matches!(
             encode_tree(

@@ -185,17 +185,18 @@ fn populated_node() -> Node<'static> {
                 contents: b"not a directory\n",
             },
         },
+        // NAR order is bytewise, and 0xff sorts after `l`.
+        NamedNode {
+            name: b"weird-link",
+            node: Node::Symlink {
+                target: WEIRD_TARGET,
+            },
+        },
         NamedNode {
             name: WEIRD_NAME,
             node: Node::Regular {
                 executable: false,
                 contents: b"weird\n",
-            },
-        },
-        NamedNode {
-            name: b"weird-link",
-            node: Node::Symlink {
-                target: WEIRD_TARGET,
             },
         },
     ];
@@ -206,6 +207,9 @@ fn populated_node() -> Node<'static> {
 fn borrowed_tree_and_filesystem_agree() {
     let dir = tempfile::tempdir().unwrap();
     populated_fixture(dir.path());
+    // The borrowed twin must be a valid NAR tree, in NAR order, so that the
+    // comparison proves the Git re-sort rather than relying on it.
+    let _ = nix_archive::nar::hash_tree(&populated_node()).expect("fixture is in NAR order");
     let from_path = hash_path::<Sha1>(dir.path()).unwrap();
     let from_node = hash_node::<Sha1>(&populated_node()).unwrap();
     assert_eq!(from_path, from_node);
