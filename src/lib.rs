@@ -6,6 +6,7 @@ pub mod git;
 mod refscan;
 #[cfg(unix)]
 mod restore;
+mod walk;
 mod wire;
 
 /// The Nix Archive (NAR) format.

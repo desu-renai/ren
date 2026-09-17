@@ -4,23 +4,14 @@
 //! [`encode_path`] streams file contents, but filesystem traversal necessarily
 //! allocates directory names so they can be sorted canonically.
 
-#[cfg(unix)]
-use std::ffi::OsStr;
-use std::ffi::OsString;
-use std::fs;
 use std::io::{self, Read, Write};
-#[cfg(unix)]
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-#[cfg(unix)]
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
 use crate::nar::Error;
-use crate::wire::{validate_child_name, write_token, MAGIC, MAX_DEPTH};
+use crate::walk::{walk_node, walk_path, NamedVisitor, Visitor, WalkError};
+use crate::wire::{validate_child_name, write_token, HashSink, MAGIC, MAX_DEPTH};
 
 /// Suffix used by Nix to preserve case-colliding NAR names on macOS.
 pub const CASE_HACK_SUFFIX: &[u8] = b"~nix~case~hack~";
@@ -183,49 +174,6 @@ impl<W: Write, N> EncoderCore<W, N> {
         })
     }
 
-    fn start_directory<'name>(&mut self, name: Option<&'name [u8]>) -> Result<(), Error>
-    where
-        N: NameStorage<'name>,
-    {
-        let named = self.start_node(name)?;
-        self.token(b"directory")?;
-        self.names.clear(self.depth);
-        self.directories[self.depth].named = named;
-        self.depth += 1;
-        Ok(())
-    }
-
-    fn end_directory(&mut self) -> Result<(), Error> {
-        self.ensure_usable()?;
-        if self.depth == 0 {
-            return Err(Error::InvalidEncoderEvent("no directory is open"));
-        }
-        let named = self.directories[self.depth - 1].named;
-
-        self.token(b")")?;
-        if named {
-            self.token(b")")?;
-        } else {
-            self.root = RootState::Complete;
-        }
-        self.depth -= 1;
-        Ok(())
-    }
-
-    fn regular<'name>(
-        &mut self,
-        name: Option<&'name [u8]>,
-        executable: bool,
-        contents: &[u8],
-    ) -> Result<(), Error>
-    where
-        N: NameStorage<'name>,
-    {
-        let named = self.start_regular(name, executable, contents.len() as u64)?;
-        self.write_all(contents)?;
-        self.finish_regular(named, contents.len() as u64)
-    }
-
     fn start_regular<'name>(
         &mut self,
         name: Option<&'name [u8]>,
@@ -244,17 +192,6 @@ impl<W: Write, N> EncoderCore<W, N> {
         self.token(b"contents")?;
         self.write_all(&size.to_le_bytes())?;
         Ok(named)
-    }
-
-    fn symlink<'name>(&mut self, name: Option<&'name [u8]>, target: &[u8]) -> Result<(), Error>
-    where
-        N: NameStorage<'name>,
-    {
-        let named = self.start_node(name)?;
-        self.token(b"symlink")?;
-        self.token(b"target")?;
-        self.token(target)?;
-        self.finish_node(named)
     }
 
     fn finish(self) -> Result<W, Error> {
@@ -366,6 +303,88 @@ impl<W: Write, N> EncoderCore<W, N> {
     }
 }
 
+impl From<WalkError> for Error {
+    fn from(error: WalkError) -> Self {
+        match error {
+            WalkError::UnsupportedFileType(path) => Self::UnsupportedFileType(path),
+            WalkError::FileChanged(path) => Self::FileChanged(path),
+            WalkError::DuplicateArchiveName(first, second) => {
+                Self::CaseHackEncodeCollision(first, second)
+            }
+            WalkError::MaxDepth(depth) => Self::MaxDepth(depth),
+            WalkError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
+/// The encoder core is what a walk drives, and what the incremental
+/// [`Encoder`] forwards to: each event becomes tokens.
+impl<W: Write, N> Visitor for EncoderCore<W, N> {
+    type Error = Error;
+
+    fn end_directory(&mut self) -> Result<(), Error> {
+        self.ensure_usable()?;
+        if self.depth == 0 {
+            return Err(Error::InvalidEncoderEvent("no directory is open"));
+        }
+        let named = self.directories[self.depth - 1].named;
+
+        self.token(b")")?;
+        if named {
+            self.token(b")")?;
+        } else {
+            self.root = RootState::Complete;
+        }
+        self.depth -= 1;
+        Ok(())
+    }
+}
+
+impl<'name, W: Write, N: NameStorage<'name>> NamedVisitor<'name> for EncoderCore<W, N> {
+    fn start_directory(&mut self, name: Option<&'name [u8]>) -> Result<(), Error> {
+        let named = self.start_node(name)?;
+        self.token(b"directory")?;
+        self.names.clear(self.depth);
+        self.directories[self.depth].named = named;
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn symlink(&mut self, name: Option<&'name [u8]>, target: &[u8]) -> Result<(), Error> {
+        let named = self.start_node(name)?;
+        self.token(b"symlink")?;
+        self.token(b"target")?;
+        self.token(target)?;
+        self.finish_node(named)
+    }
+
+    /// Stream the contents through the same bounded payload writer the
+    /// incremental encoder exposes, so a short or failing reader poisons the
+    /// encoder exactly as an abandoned [`RegularWriter`] does.
+    fn regular(
+        &mut self,
+        name: Option<&'name [u8]>,
+        executable: bool,
+        len: u64,
+        contents: &mut dyn Read,
+    ) -> Result<(), Error> {
+        let mut payload = PayloadWriter::start(self, name, executable, len)?;
+        io::copy(contents, &mut payload)?;
+        payload.finish()
+    }
+
+    fn regular_bytes(
+        &mut self,
+        name: Option<&'name [u8]>,
+        executable: bool,
+        contents: &[u8],
+    ) -> Result<(), Error> {
+        let named = self.start_regular(name, executable, contents.len() as u64)?;
+        self.write_all(contents)?;
+        self.finish_regular(named, contents.len() as u64)
+    }
+}
+
 /// A validated, incremental NAR encoder.
 ///
 /// Nodes are supplied in root-first order. A root has no name, while every
@@ -400,7 +419,7 @@ impl<W: Write> Encoder<W> {
         executable: bool,
         contents: &[u8],
     ) -> Result<(), Error> {
-        self.core.regular(name, executable, contents)
+        self.core.regular_bytes(name, executable, contents)
     }
 
     /// Start a regular-file node whose contents will be streamed.
@@ -414,7 +433,9 @@ impl<W: Write> Encoder<W> {
         executable: bool,
         size: u64,
     ) -> Result<RegularWriter<'_, W>, Error> {
-        start_regular_writer(&mut self.core, name, executable, size)
+        Ok(RegularWriter {
+            payload: PayloadWriter::start(&mut self.core, name, executable, size)?,
+        })
     }
 
     /// Write a complete symbolic-link node.
@@ -434,32 +455,57 @@ impl<W: Write> Encoder<W> {
 /// too many bytes, or encountering a non-retryable underlying writer error
 /// poisons the encoder.
 pub struct RegularWriter<'a, W> {
-    core: &'a mut EncoderCore<W, OwnedNames>,
+    payload: PayloadWriter<'a, W, OwnedNames>,
+}
+
+impl<W: Write> RegularWriter<'_, W> {
+    /// Finish this file after verifying its declared byte count.
+    pub fn finish(self) -> Result<(), Error> {
+        self.payload.finish()
+    }
+}
+
+impl<W: Write> Write for RegularWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.payload.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.payload.flush()
+    }
+}
+
+/// The bounded payload writer behind [`RegularWriter`], over any name
+/// storage so a walk can stream into a borrowed-name core too.
+struct PayloadWriter<'a, W, N> {
+    core: &'a mut EncoderCore<W, N>,
     expected: u64,
     written: u64,
     named: bool,
     finished: bool,
 }
 
-fn start_regular_writer<'encoder, W: Write>(
-    core: &'encoder mut EncoderCore<W, OwnedNames>,
-    name: Option<&[u8]>,
-    executable: bool,
-    size: u64,
-) -> Result<RegularWriter<'encoder, W>, Error> {
-    let named = core.start_regular(name, executable, size)?;
-    Ok(RegularWriter {
-        core,
-        expected: size,
-        written: 0,
-        named,
-        finished: false,
-    })
-}
+impl<'a, W: Write, N> PayloadWriter<'a, W, N> {
+    fn start<'name>(
+        core: &'a mut EncoderCore<W, N>,
+        name: Option<&'name [u8]>,
+        executable: bool,
+        size: u64,
+    ) -> Result<Self, Error>
+    where
+        N: NameStorage<'name>,
+    {
+        let named = core.start_regular(name, executable, size)?;
+        Ok(Self {
+            core,
+            expected: size,
+            written: 0,
+            named,
+            finished: false,
+        })
+    }
 
-impl<W: Write> RegularWriter<'_, W> {
-    /// Finish this file after verifying its declared byte count.
-    pub fn finish(mut self) -> Result<(), Error> {
+    fn finish(mut self) -> Result<(), Error> {
         self.core.ensure_not_poisoned()?;
         if self.written != self.expected {
             self.core.poisoned = true;
@@ -474,7 +520,7 @@ impl<W: Write> RegularWriter<'_, W> {
     }
 }
 
-impl<W: Write> Write for RegularWriter<'_, W> {
+impl<W: Write, N> Write for PayloadWriter<'_, W, N> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.core.poisoned {
             return Err(io::Error::other("NAR encoder is poisoned"));
@@ -524,7 +570,7 @@ impl<W: Write> Write for RegularWriter<'_, W> {
     }
 }
 
-impl<W> Drop for RegularWriter<'_, W> {
+impl<W, N> Drop for PayloadWriter<'_, W, N> {
     fn drop(&mut self) {
         if !self.finished {
             self.core.poisoned = true;
@@ -547,6 +593,13 @@ impl NarHash {
     pub const fn into_parts(self) -> (u64, [u8; 32]) {
         (self.size, self.sha256)
     }
+
+    pub(crate) fn from_sink(sink: NarHashSink) -> Self {
+        Self {
+            size: sink.len(),
+            sha256: sink.finalize().into(),
+        }
+    }
 }
 
 /// Serialize an already-sorted borrowed tree without allocating.
@@ -555,15 +608,15 @@ impl NarHash {
 /// validated and directory order is checked while the tree is written.
 pub fn encode_tree<'tree>(w: &mut (impl Write + ?Sized), tree: &Node<'tree>) -> Result<(), Error> {
     let mut encoder = EncoderCore::new(w, BorrowedNames::new())?;
-    encode_tree_node(&mut encoder, None, tree)?;
+    walk_node(&mut encoder, None, tree)?;
     encoder.finish().map(|_| ())
 }
 
 /// NAR size and SHA-256 for [`encode_tree`], without allocation.
 pub fn hash_tree(tree: &Node<'_>) -> Result<NarHash, Error> {
-    let mut sink = HashSink::new();
+    let mut sink = NarHashSink::new();
     encode_tree(&mut sink, tree)?;
-    Ok(sink.finish())
+    Ok(NarHash::from_sink(sink))
 }
 
 /// Serialize the filesystem tree at `path` as a NAR into `w`.
@@ -584,7 +637,7 @@ pub fn encode_path(
     case_hack: CaseHack,
 ) -> Result<(), Error> {
     let mut encoder = EncoderCore::new(w, OwnedNames::new())?;
-    encode_fs_root(&mut encoder, path, case_hack)?;
+    walk_path(&mut encoder, path, case_hack)?;
     encoder.finish().map(|_| ())
 }
 
@@ -597,9 +650,9 @@ pub fn encode_path(
 /// `case_hack` is required rather than defaulted because it changes the hash.
 /// Pass [`CaseHack::native`] to reproduce Nix's own default.
 pub fn hash_path(path: &Path, case_hack: CaseHack) -> Result<NarHash, Error> {
-    let mut sink = HashSink::new();
+    let mut sink = NarHashSink::new();
     encode_path(&mut sink, path, case_hack)?;
-    Ok(sink.finish())
+    Ok(NarHash::from_sink(sink))
 }
 
 /// Renamed to [`encode_path`], which now takes the setting directly.
@@ -648,350 +701,14 @@ pub fn hash_regular(contents: &[u8], executable: bool) -> NarHash {
     .expect("a regular borrowed node is always valid")
 }
 
-pub(crate) struct HashSink {
-    hasher: Sha256,
-    len: u64,
-}
-
-impl HashSink {
-    pub(crate) fn new() -> Self {
-        Self {
-            hasher: Sha256::new(),
-            len: 0,
-        }
-    }
-
-    pub(crate) fn finish(self) -> NarHash {
-        NarHash {
-            size: self.len,
-            sha256: self.hasher.finalize().into(),
-        }
-    }
-}
-
-impl Write for HashSink {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.hasher.update(buf);
-        self.len += buf.len() as u64;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-fn encode_tree_node<'tree, W: Write>(
-    encoder: &mut EncoderCore<W, BorrowedNames<'tree>>,
-    name: Option<&'tree [u8]>,
-    node: &Node<'tree>,
-) -> Result<(), Error> {
-    match node {
-        Node::Regular {
-            executable,
-            contents,
-        } => encoder.regular(name, *executable, contents),
-        Node::Symlink { target } => encoder.symlink(name, target),
-        Node::Directory(children) => {
-            encoder.start_directory(name)?;
-            for child in *children {
-                encode_tree_node(encoder, Some(child.name), &child.node)?;
-            }
-            encoder.end_directory()
-        }
-    }
-}
-
-struct DirectoryName {
-    disk: OsString,
-    #[cfg(unix)]
-    archive_len: usize,
-    #[cfg(windows)]
-    archive: Vec<u8>,
-}
-
-impl DirectoryName {
-    fn archive_bytes(&self) -> &[u8] {
-        #[cfg(unix)]
-        {
-            &self.disk.as_bytes()[..self.archive_len]
-        }
-        #[cfg(windows)]
-        {
-            &self.archive
-        }
-    }
-}
-
-#[cfg(unix)]
-fn encode_fs_root<W: Write>(
-    encoder: &mut EncoderCore<W, OwnedNames>,
-    path: &Path,
-    case_hack: CaseHack,
-) -> Result<(), Error> {
-    let metadata = fs::symlink_metadata(path)?;
-
-    if metadata.file_type().is_symlink() {
-        return encoder.symlink(None, fs::read_link(path)?.as_os_str().as_bytes());
-    }
-
-    if !metadata.is_file() && !metadata.is_dir() {
-        return Err(Error::UnsupportedFileType(path.to_owned()));
-    }
-
-    let file = open_path_node(path, metadata.is_dir())?;
-    let mut diagnostic_path = path.to_owned();
-    encode_opened_node(encoder, None, file, &mut diagnostic_path, case_hack)
-}
-
-#[cfg(unix)]
-fn encode_fs_child<W: Write>(
-    encoder: &mut EncoderCore<W, OwnedNames>,
-    parent: &fs::File,
-    name: &OsStr,
-    archive_name: &[u8],
-    path: &mut PathBuf,
-    case_hack: CaseHack,
-) -> Result<(), Error> {
-    let stat =
-        rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
-    match FileType::from_raw_mode(stat.st_mode) {
-        FileType::Symlink => {
-            let target =
-                rustix::fs::readlinkat(parent, name, Vec::new()).map_err(io::Error::from)?;
-            encoder.symlink(Some(archive_name), target.as_bytes())
-        }
-        FileType::RegularFile => {
-            let file = open_child_node(parent, name, false)?;
-            encode_opened_node(encoder, Some(archive_name), file, path, case_hack)
-        }
-        FileType::Directory => {
-            let file = open_child_node(parent, name, true)?;
-            encode_opened_node(encoder, Some(archive_name), file, path, case_hack)
-        }
-        _ => Err(Error::UnsupportedFileType(path.clone())),
-    }
-}
-
-#[cfg(unix)]
-fn encode_opened_node<W: Write>(
-    encoder: &mut EncoderCore<W, OwnedNames>,
-    name: Option<&[u8]>,
-    mut file: fs::File,
-    path: &mut PathBuf,
-    case_hack: CaseHack,
-) -> Result<(), Error> {
-    let metadata = file.metadata()?;
-
-    if metadata.is_file() {
-        // Owner-execute alone decides executability, matching Nix's dump().
-        // Stream the contents: length from metadata, then a straight copy.
-        // If the file changes size mid-encode the archive would be corrupt,
-        // so verify the copied length.
-        let len = metadata.len();
-        let executable = metadata.permissions().mode() & 0o100 != 0;
-        let mut contents = start_regular_writer(encoder, name, executable, len)?;
-        let copied = io::copy(&mut (&mut file).take(len), &mut contents)?;
-        if copied != len {
-            return Err(Error::FileChanged(path.clone()));
-        }
-        // A regular read cannot sit at EOF early, but it can grow past it.
-        if file.take(1).read(&mut [0u8; 1])? != 0 {
-            return Err(Error::FileChanged(path.clone()));
-        }
-        contents.finish()
-    } else if metadata.is_dir() {
-        encoder.start_directory(name)?;
-        let mut names = read_directory_names(&file, case_hack)?;
-        names.sort_unstable_by(|a, b| a.archive_bytes().cmp(b.archive_bytes()));
-
-        for pair in names.windows(2) {
-            if pair[0].archive_bytes() == pair[1].archive_bytes() {
-                return Err(Error::CaseHackEncodeCollision(
-                    path.join(&pair[0].disk),
-                    path.join(&pair[1].disk),
-                ));
-            }
-        }
-
-        for name in names {
-            path.push(&name.disk);
-            let result = encode_fs_child(
-                encoder,
-                &file,
-                &name.disk,
-                name.archive_bytes(),
-                path,
-                case_hack,
-            );
-            path.pop();
-            result?;
-        }
-        encoder.end_directory()
-    } else {
-        Err(Error::UnsupportedFileType(path.clone()))
-    }
-}
-
-#[cfg(unix)]
-fn open_flags(directory: bool) -> OFlags {
-    let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    if directory {
-        flags |= OFlags::DIRECTORY;
-    }
-    flags
-}
-
-#[cfg(unix)]
-fn open_path_node(path: &Path, directory: bool) -> io::Result<fs::File> {
-    rustix::fs::open(path, open_flags(directory), Mode::empty())
-        .map(fs::File::from)
-        .map_err(io::Error::from)
-}
-
-#[cfg(unix)]
-fn open_child_node(parent: &fs::File, name: &OsStr, directory: bool) -> io::Result<fs::File> {
-    rustix::fs::openat(parent, name, open_flags(directory), Mode::empty())
-        .map(fs::File::from)
-        .map_err(io::Error::from)
-}
-
-#[cfg(unix)]
-fn read_directory_names(
-    directory: &fs::File,
-    case_hack: CaseHack,
-) -> io::Result<Vec<DirectoryName>> {
-    let entries = Dir::read_from(directory).map_err(io::Error::from)?;
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(io::Error::from)?;
-        let bytes = entry.file_name().to_bytes();
-        if bytes == b"." || bytes == b".." {
-            continue;
-        }
-        let disk = OsString::from_vec(bytes.to_vec());
-        let archive_len = if case_hack.is_enabled() {
-            find_subslice(disk.as_bytes(), CASE_HACK_SUFFIX)
-                .unwrap_or_else(|| disk.as_bytes().len())
-        } else {
-            disk.as_bytes().len()
-        };
-        names.push(DirectoryName { disk, archive_len });
-    }
-    Ok(names)
-}
-
-#[cfg(windows)]
-fn encode_fs_root<W: Write>(
-    encoder: &mut EncoderCore<W, OwnedNames>,
-    path: &Path,
-    case_hack: CaseHack,
-) -> Result<(), Error> {
-    let mut diagnostic_path = path.to_owned();
-    encode_windows_node(encoder, None, &mut diagnostic_path, case_hack)
-}
-
-#[cfg(windows)]
-fn encode_windows_node<W: Write>(
-    encoder: &mut EncoderCore<W, OwnedNames>,
-    name: Option<&[u8]>,
-    path: &mut PathBuf,
-    case_hack: CaseHack,
-) -> Result<(), Error> {
-    let metadata = fs::symlink_metadata(&*path)?;
-
-    if metadata.file_type().is_symlink() {
-        let target = fs::read_link(&*path)?;
-        let target = windows_path_bytes(&target)?;
-        return encoder.symlink(name, &target);
-    }
-
-    if metadata.is_file() {
-        let mut file = fs::File::open(&*path)?;
-        let len = metadata.len();
-        let mut contents = start_regular_writer(encoder, name, false, len)?;
-        let copied = io::copy(&mut (&mut file).take(len), &mut contents)?;
-        let mut trailing = [0u8; 1];
-        if copied != len || file.take(1).read(&mut trailing)? != 0 {
-            return Err(Error::FileChanged(path.clone()));
-        }
-        return contents.finish();
-    }
-
-    if !metadata.is_dir() {
-        return Err(Error::UnsupportedFileType(path.clone()));
-    }
-
-    encoder.start_directory(name)?;
-    let mut names = read_windows_directory_names(path, case_hack)?;
-    names.sort_unstable_by(|a, b| a.archive_bytes().cmp(b.archive_bytes()));
-    for pair in names.windows(2) {
-        if pair[0].archive_bytes() == pair[1].archive_bytes() {
-            return Err(Error::CaseHackEncodeCollision(
-                path.join(&pair[0].disk),
-                path.join(&pair[1].disk),
-            ));
-        }
-    }
-
-    for child in names {
-        path.push(&child.disk);
-        let result = encode_windows_node(encoder, Some(child.archive_bytes()), path, case_hack);
-        path.pop();
-        result?;
-    }
-    encoder.end_directory()
-}
-
-#[cfg(windows)]
-fn read_windows_directory_names(
-    directory: &Path,
-    case_hack: CaseHack,
-) -> io::Result<Vec<DirectoryName>> {
-    fs::read_dir(directory)?
-        .map(|entry| {
-            let disk = entry?.file_name();
-            let text = disk.to_str().ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Windows NAR paths must be valid UTF-8",
-                )
-            })?;
-            let bytes = text.as_bytes();
-            let archive_len = if case_hack.is_enabled() {
-                find_subslice(bytes, CASE_HACK_SUFFIX).unwrap_or(bytes.len())
-            } else {
-                bytes.len()
-            };
-            let archive = bytes[..archive_len].to_vec();
-            Ok(DirectoryName { disk, archive })
-        })
-        .collect()
-}
-
-#[cfg(windows)]
-fn windows_path_bytes(path: &Path) -> io::Result<Vec<u8>> {
-    path.to_str()
-        .map(|path| path.as_bytes().to_vec())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Windows NAR symlink targets must be valid UTF-8",
-            )
-        })
-}
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
-}
+/// A [`HashSink`] producing the NAR's SHA-256; [`NarHash::from_sink`] reads it.
+pub(crate) type NarHashSink = HashSink<Sha256>;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[cfg(unix)]
-    use crate::nar::{decode, Entry};
+    use std::os::unix::fs::PermissionsExt;
 
     /// encode_regular must agree byte for byte with encode_path over the same
     /// contents written to disk (which dump_parity holds against nix-store).
@@ -1023,66 +740,5 @@ mod tests {
                 from_fs.len() as u64
             );
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn opened_nodes_cannot_be_redirected_by_path_swaps() {
-        let tmp = tempfile::tempdir().unwrap();
-
-        let mut regular = tmp.path().join("regular");
-        let moved_regular = tmp.path().join("moved-regular");
-        let secret = tmp.path().join("secret");
-        fs::write(&regular, b"expected").unwrap();
-        fs::write(&secret, b"must not leak").unwrap();
-        let opened_regular = open_path_node(&regular, false).unwrap();
-        fs::rename(&regular, &moved_regular).unwrap();
-        std::os::unix::fs::symlink(&secret, &regular).unwrap();
-
-        let mut regular_encoder = EncoderCore::new(Vec::new(), OwnedNames::new()).unwrap();
-        encode_opened_node(
-            &mut regular_encoder,
-            None,
-            opened_regular,
-            &mut regular,
-            CaseHack::Disabled,
-        )
-        .unwrap();
-        let regular_nar = regular_encoder.finish().unwrap();
-        assert!(matches!(
-            decode(&regular_nar).unwrap().as_slice(),
-            [Entry::Regular { contents, .. }] if *contents == b"expected"
-        ));
-
-        let mut directory = tmp.path().join("directory");
-        let moved_directory = tmp.path().join("moved-directory");
-        let outside = tmp.path().join("outside");
-        fs::create_dir(&directory).unwrap();
-        fs::write(directory.join("inside"), b"expected child").unwrap();
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("outside"), b"must not leak").unwrap();
-        let opened_directory = open_path_node(&directory, true).unwrap();
-        fs::rename(&directory, &moved_directory).unwrap();
-        std::os::unix::fs::symlink(&outside, &directory).unwrap();
-
-        let mut directory_encoder = EncoderCore::new(Vec::new(), OwnedNames::new()).unwrap();
-        encode_opened_node(
-            &mut directory_encoder,
-            None,
-            opened_directory,
-            &mut directory,
-            CaseHack::Disabled,
-        )
-        .unwrap();
-        let directory_nar = directory_encoder.finish().unwrap();
-        let entries = decode(&directory_nar).unwrap();
-        assert!(entries.iter().any(|entry| matches!(
-            entry,
-            Entry::Regular { path, contents, .. }
-                if path == Path::new("inside") && *contents == b"expected child"
-        )));
-        assert!(!entries
-            .iter()
-            .any(|entry| entry.path() == Path::new("outside")));
     }
 }

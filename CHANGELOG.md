@@ -12,7 +12,10 @@ The format is based on [Keep a Changelog], and this project adheres to
 - Add the `git` module for Nix's `git` file ingestion method: blob and tree
   object encoding, Git-order tree entry sorting, hashing generic over
   `digest::Digest`, parsing of blob and tree objects, `hash_node` for borrowed
-  NAR trees, and Unix `hash_path` matching `nix hash path --mode git`.
+  NAR trees, and `hash_path` matching `nix hash path --mode git`. Filesystem
+  and borrowed-tree traversal is shared with the NAR encoder, so Git hashing
+  gets the same descriptor-relative walk on Unix and the same UTF-8 rules on
+  Windows.
 
 ## [0.5.0] - 2026-09-04
 

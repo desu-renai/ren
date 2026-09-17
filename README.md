@@ -6,10 +6,10 @@ formats, without linking to Nix.
 The crate implements the Nix Archive format under `nix_archive::nar` and
 Nix's Git object hashing, the `git` file ingestion method, under
 `nix_archive::git`. The wire APIs preserve names, symlink targets, and file
-contents as raw bytes. Filesystem encoding works on Unix and Windows; Windows
-paths and symlink targets must be UTF-8, and regular files are non-executable,
-matching Nix's Windows stat behavior. Filesystem restoration and Git hashing
-of filesystem paths are Unix-only.
+contents as raw bytes. Filesystem encoding and Git hashing share one
+traversal and work on Unix and Windows; Windows paths and symlink targets
+must be UTF-8, and regular files are non-executable, matching Nix's Windows
+stat behavior. Filesystem restoration is Unix-only.
 
 ## Highlights
 
@@ -386,7 +386,7 @@ The `nix-archive` command exposes the same choice as `--case-hack
 | `ReferencePattern` | Allocates candidate lookup state once; clones share it |
 | `ReferenceScanner` / `ReferenceWriter` | Allocates match state at construction; no allocations while scanning |
 | `git::encode_tree` / `git::hash_tree` / `git::hash_blob` | Zero allocations with an allocation-free writer |
-| `git::hash_node` / `git::hash_path` | Allocates per-directory child hashes for Git-order sorting; streams file payloads |
+| `git::hash_node` / `git::hash_path` | Allocates per-directory child names and hashes for Git-order sorting; streams file payloads |
 | `git::decode_tree` | Allocates the entry vector; names and hashes remain borrowed |
 | `restore` | Allocates the directory stack, plus per-directory collision state when the case hack is on; payloads are never copied |
 | `restore_reader` | Payload-independent; the same, plus `decode_events_reader`'s buffers |

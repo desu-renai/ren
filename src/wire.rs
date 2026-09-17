@@ -5,6 +5,8 @@
 
 use std::io::{self, Read, Write};
 
+use digest::{Digest, Output};
+
 use crate::nar::Error;
 
 pub(crate) const MAGIC: &[u8] = b"nix-archive-1";
@@ -46,11 +48,53 @@ pub(crate) fn validate_child_name(name: &[u8], previous: Option<&[u8]>) -> Resul
 }
 
 pub(crate) fn validate_name(name: &[u8]) -> Result<(), Error> {
-    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
-    {
-        return Err(Error::InvalidName(describe_bytes(name)));
+    if is_valid_name(name) {
+        Ok(())
+    } else {
+        Err(Error::InvalidName(describe_bytes(name)))
     }
-    Ok(())
+}
+
+/// Whether `name` can be a directory entry: non-empty, not `.` or `..`, and
+/// free of `/` and NUL. NAR and Git trees share this rule.
+pub(crate) fn is_valid_name(name: &[u8]) -> bool {
+    !name.is_empty() && name != b"." && name != b".." && !name.contains(&b'/') && !name.contains(&0)
+}
+
+/// A `Write` that feeds a digest and counts bytes instead of storing them.
+pub(crate) struct HashSink<D> {
+    hasher: D,
+    len: u64,
+}
+
+impl<D: Digest> HashSink<D> {
+    pub(crate) fn new() -> Self {
+        Self {
+            hasher: D::new(),
+            len: 0,
+        }
+    }
+
+    /// Bytes written so far.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn finalize(self) -> Output<D> {
+        self.hasher.finalize()
+    }
+}
+
+impl<D: Digest> Write for HashSink<D> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.hasher.update(buf);
+        self.len += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Write one token.

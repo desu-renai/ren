@@ -4,8 +4,8 @@
 //! file system object model, and `nix hash path --mode git` (behind the
 //! `git-hashing` experimental feature) is what a fixed-output derivation with
 //! `outputHashMode = "git"` or a fetcher's `treeHash` is verified against.
-//! This module follows Nix's `libutil/git.cc` and is tested against it and
-//! against `git hash-object` and `git mktree`.
+//! This module follows Nix's `libutil/git.cc` and is tested against it,
+//! against `git write-tree`, and against well-known Git object hashes.
 //!
 //! Only blobs and trees exist here, never commits or tags. A regular file or
 //! a symlink target is a blob; a directory is a tree whose entries carry a
@@ -16,26 +16,28 @@
 //! Hashing is generic over [`digest::Digest`]. Nix accepts SHA-1 and SHA-256
 //! for Git objects, so tree entries must carry 20 or 32 byte hashes and every
 //! entry of one tree must use the same length.
+//!
+//! Trees and filesystem paths are traversed by the same walker as the NAR
+//! encoder; [`hash_node`] and [`hash_path`] only supply the visitor that
+//! turns each node into a Git object.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 
 use digest::{Digest, Output};
 use thiserror::Error;
 
-use crate::encoder::Node;
-use crate::wire::describe_bytes;
+use crate::encoder::{CaseHack, Node};
+use crate::walk::{walk_node, walk_path, NamedVisitor, Visitor, WalkError};
+use crate::wire::{describe_bytes, is_valid_name, HashSink};
 
 /// Length of a SHA-1 Git object hash.
 pub const SHA1_LENGTH: usize = 20;
 
 /// Length of a SHA-256 Git object hash.
 pub const SHA256_LENGTH: usize = 32;
-
-/// Maximum directory nesting accepted by [`hash_node`] and [`hash_path`],
-/// matching the NAR encoder.
-const MAX_DEPTH: usize = crate::wire::MAX_DEPTH;
 
 /// A malformed Git object, an invalid tree, or a filesystem failure.
 #[derive(Debug, Error)]
@@ -47,6 +49,8 @@ pub enum Error {
     UnsortedEntries(String, String),
     #[error("tree entry {0:?} appears twice")]
     DuplicateName(String),
+    #[error("Git object hash is {0} bytes; expected 20 (SHA-1) or 32 (SHA-256)")]
+    UnsupportedHashLength(usize),
     #[error("tree entry hash is {actual} bytes; expected {expected}")]
     HashLength { expected: usize, actual: usize },
     #[error("blob declared {expected} bytes but received {actual}")]
@@ -71,6 +75,23 @@ pub enum Error {
     Io(#[from] io::Error),
 }
 
+impl From<WalkError> for Error {
+    fn from(error: WalkError) -> Self {
+        match error {
+            WalkError::UnsupportedFileType(path) => Self::UnsupportedFileType(path),
+            WalkError::FileChanged(path) => Self::FileChanged(path),
+            WalkError::DuplicateArchiveName(_, second) => Self::DuplicateName(
+                second
+                    .file_name()
+                    .map(|name| describe_bytes(name.as_encoded_bytes()))
+                    .unwrap_or_default(),
+            ),
+            WalkError::MaxDepth(depth) => Self::MaxDepth(depth),
+            WalkError::Io(error) => Self::Io(error),
+        }
+    }
+}
+
 /// The kind of a Git object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectType {
@@ -79,10 +100,11 @@ pub enum ObjectType {
 }
 
 impl ObjectType {
-    const fn header_prefix(self) -> &'static [u8] {
+    /// The type name that opens an object header.
+    pub const fn name(self) -> &'static str {
         match self {
-            Self::Blob => b"blob ",
-            Self::Tree => b"tree ",
+            Self::Blob => "blob",
+            Self::Tree => "tree",
         }
     }
 }
@@ -137,6 +159,15 @@ impl Mode {
 
     pub const fn is_directory(self) -> bool {
         matches!(self, Self::Directory)
+    }
+
+    /// The mode of a regular file with the given executable bit.
+    const fn for_file(executable: bool) -> Self {
+        if executable {
+            Self::Executable
+        } else {
+            Self::Regular
+        }
     }
 
     fn from_octal(text: &[u8]) -> Option<Self> {
@@ -208,65 +239,56 @@ pub fn sort_entries(entries: &mut [TreeEntry<'_>]) {
 }
 
 fn validate_name(name: &[u8]) -> Result<(), Error> {
-    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0)
-    {
-        return Err(Error::InvalidName(describe_bytes(name)));
+    if is_valid_name(name) {
+        Ok(())
+    } else {
+        Err(Error::InvalidName(describe_bytes(name)))
     }
-    Ok(())
+}
+
+fn validate_hash_len(len: usize) -> Result<(), Error> {
+    if len == SHA1_LENGTH || len == SHA256_LENGTH {
+        Ok(())
+    } else {
+        Err(Error::UnsupportedHashLength(len))
+    }
 }
 
 /// Check names, order and hash lengths, and return the body length.
 fn validate_tree(entries: &[TreeEntry<'_>]) -> Result<u64, Error> {
+    let Some(first) = entries.first() else {
+        return Ok(0);
+    };
+    let hash_len = first.hash.len();
+    validate_hash_len(hash_len)?;
     let mut body = 0u64;
-    let hash_len = entries.first().map(|entry| entry.hash.len());
-    for (index, entry) in entries.iter().enumerate() {
+    for entry in entries {
         validate_name(entry.name)?;
-        let expected = hash_len.unwrap_or(entry.hash.len());
-        if entry.hash.len() != expected {
+        if entry.hash.len() != hash_len {
             return Err(Error::HashLength {
-                expected,
+                expected: hash_len,
                 actual: entry.hash.len(),
             });
-        }
-        if entry.hash.len() != SHA1_LENGTH && entry.hash.len() != SHA256_LENGTH {
-            return Err(Error::HashLength {
-                expected: SHA1_LENGTH,
-                actual: entry.hash.len(),
-            });
-        }
-        if index > 0 {
-            let previous = &entries[index - 1];
-            if previous.name == entry.name {
-                return Err(Error::DuplicateName(describe_bytes(entry.name)));
-            }
-            if compare_entries(previous, entry) != Ordering::Less {
-                return Err(Error::UnsortedEntries(
-                    describe_bytes(entry.name),
-                    describe_bytes(previous.name),
-                ));
-            }
         }
         body += entry.encoded_len();
+    }
+    for pair in entries.windows(2) {
+        let (previous, entry) = (&pair[0], &pair[1]);
+        if previous.name == entry.name {
+            return Err(Error::DuplicateName(describe_bytes(entry.name)));
+        }
+        if compare_entries(previous, entry) != Ordering::Less {
+            return Err(Error::UnsortedEntries(
+                describe_bytes(entry.name),
+                describe_bytes(previous.name),
+            ));
+        }
     }
     Ok(body)
 }
 
 fn write_header(w: &mut (impl Write + ?Sized), kind: ObjectType, size: u64) -> io::Result<()> {
-    // `u64::MAX` has 20 decimal digits.
-    let mut digits = [0u8; 20];
-    let mut end = digits.len();
-    let mut rest = size;
-    loop {
-        end -= 1;
-        digits[end] = b'0' + (rest % 10) as u8;
-        rest /= 10;
-        if rest == 0 {
-            break;
-        }
-    }
-    w.write_all(kind.header_prefix())?;
-    w.write_all(&digits[end..])?;
-    w.write_all(b"\0")
+    write!(w, "{} {size}\0", kind.name())
 }
 
 /// Write the `blob <size>\0` header that precedes blob contents.
@@ -285,15 +307,9 @@ pub fn encode_blob(w: &mut (impl Write + ?Sized), contents: &[u8]) -> io::Result
 
 /// Git object hash of in-memory blob contents, as `git hash-object` reports.
 pub fn hash_blob<D: Digest>(contents: &[u8]) -> Output<D> {
-    let mut hasher = D::new();
-    write_header(
-        &mut DigestWriter(&mut hasher),
-        ObjectType::Blob,
-        contents.len() as u64,
-    )
-    .expect("hashing does not fail");
-    hasher.update(contents);
-    hasher.finalize()
+    let mut sink = HashSink::<D>::new();
+    encode_blob(&mut sink, contents).expect("hashing does not fail");
+    sink.finalize()
 }
 
 /// A blob object being written with externally supplied contents.
@@ -372,9 +388,9 @@ pub fn encode_tree(w: &mut (impl Write + ?Sized), entries: &[TreeEntry<'_>]) -> 
 /// Git object hash of a tree from entries already in Git order, as
 /// `git mktree` reports.
 pub fn hash_tree<D: Digest>(entries: &[TreeEntry<'_>]) -> Result<Output<D>, Error> {
-    let mut hasher = D::new();
-    encode_tree(&mut DigestWriter(&mut hasher), entries)?;
-    Ok(hasher.finalize())
+    let mut sink = HashSink::<D>::new();
+    encode_tree(&mut sink, entries)?;
+    Ok(sink.finalize())
 }
 
 /// The mode and object hash of one hashed file system object.
@@ -427,48 +443,160 @@ impl<D: Digest> Hashed<D> {
 ///
 /// This is `nix hash path --mode git` for an in-memory tree. Directory
 /// children arrive in NAR order and are re-sorted into Git order per
-/// directory, which allocates in proportion to the widest directory. File
-/// contents are hashed without copying.
-pub fn hash_node<D: Digest>(node: &Node<'_>) -> Result<Hashed<D>, Error> {
-    hash_node_at_depth(node, 0)
+/// directory, which allocates in proportion to the widest directory; names
+/// stay borrowed and file contents are hashed without copying.
+pub fn hash_node<'tree, D: Digest>(node: &Node<'tree>) -> Result<Hashed<D>, Error> {
+    let mut hasher = Hasher::<D, &'tree [u8]>::new();
+    walk_node(&mut hasher, None, node)?;
+    Ok(hasher.finish())
 }
 
-fn hash_node_at_depth<D: Digest>(node: &Node<'_>, depth: usize) -> Result<Hashed<D>, Error> {
-    match *node {
-        Node::Regular {
-            executable,
-            contents,
-        } => Ok(Hashed {
-            mode: if executable {
-                Mode::Executable
-            } else {
-                Mode::Regular
-            },
-            hash: hash_blob::<D>(contents),
-        }),
-        Node::Symlink { target } => Ok(Hashed {
-            mode: Mode::Symlink,
-            hash: hash_blob::<D>(target),
-        }),
-        Node::Directory(children) => {
-            if depth >= MAX_DEPTH {
-                return Err(Error::MaxDepth(MAX_DEPTH));
-            }
-            let mut hashed = Vec::with_capacity(children.len());
-            for child in children {
-                hashed.push(hash_node_at_depth::<D>(&child.node, depth + 1)?);
-            }
-            let mut entries: Vec<TreeEntry<'_>> = children
-                .iter()
-                .zip(&hashed)
-                .map(|(child, hashed)| hashed.entry(child.name))
-                .collect();
-            sort_entries(&mut entries);
-            Ok(Hashed {
-                mode: Mode::Directory,
-                hash: hash_tree::<D>(&entries)?,
-            })
+/// Hash the file system tree at `path` as Git objects.
+///
+/// This is `nix hash path --mode git` for a path, sharing the NAR encoder's
+/// traversal: on Unix owner-execute decides executability and children are
+/// opened relative to their parent descriptor, so a symlink swapped into the
+/// tree during hashing is not followed; on Windows names and symlink targets
+/// must be UTF-8 and regular files are never executable. Symlinks become
+/// blobs of their target, directory entries are sorted into Git order, and
+/// file contents are streamed rather than buffered.
+pub fn hash_path<D: Digest>(path: &Path) -> Result<Hashed<D>, Error> {
+    let mut hasher = Hasher::<D, Vec<u8>>::new();
+    walk_path(&mut hasher, path, CaseHack::Disabled)?;
+    Ok(hasher.finish())
+}
+
+/// The walk visitor that folds nodes into Git objects.
+///
+/// Children are collected per open directory and become a tree when the
+/// directory ends. The stack starts with one unnamed frame standing in for
+/// the root's parent, so every finished node has somewhere to go and the
+/// root's object is that frame's only child once the walk is over.
+///
+/// `N` stores child names: a borrowed tree lends `&[u8]` for its lifetime,
+/// while a filesystem walk lends each name only for the call and so needs
+/// `Vec<u8>`.
+struct Hasher<D: Digest, N> {
+    /// Open directories, innermost last, below the sentinel frame.
+    open: Vec<OpenDirectory<D, N>>,
+}
+
+struct OpenDirectory<D: Digest, N> {
+    name: Option<N>,
+    children: Vec<(Option<N>, Hashed<D>)>,
+}
+
+impl<D: Digest, N: Borrow<[u8]>> Hasher<D, N> {
+    fn new() -> Self {
+        Self {
+            open: vec![OpenDirectory {
+                name: None,
+                children: Vec::new(),
+            }],
         }
+    }
+
+    /// Record a finished node under the innermost open directory.
+    fn add(&mut self, name: Option<N>, hashed: Hashed<D>) {
+        self.open
+            .last_mut()
+            .expect("the sentinel frame is never closed")
+            .children
+            .push((name, hashed));
+    }
+
+    fn finish(mut self) -> Hashed<D> {
+        let sentinel = self.open.pop().expect("the sentinel frame is never closed");
+        let (_, root) = sentinel
+            .children
+            .into_iter()
+            .next()
+            .expect("a completed walk hashed its root");
+        root
+    }
+}
+
+impl<D: Digest, N: Borrow<[u8]>> Visitor for Hasher<D, N> {
+    type Error = Error;
+
+    fn end_directory(&mut self) -> Result<(), Error> {
+        let directory = self
+            .open
+            .pop()
+            .expect("a walk closes only open directories");
+        // A child inside a directory always has a name; an unnamed one is
+        // a walker bug that the empty name makes visible as InvalidName.
+        let mut entries: Vec<TreeEntry<'_>> = directory
+            .children
+            .iter()
+            .map(|(name, hashed)| hashed.entry(name.as_ref().map_or(&[], Borrow::borrow)))
+            .collect();
+        sort_entries(&mut entries);
+        let hash = hash_tree::<D>(&entries)?;
+        self.add(
+            directory.name,
+            Hashed {
+                mode: Mode::Directory,
+                hash,
+            },
+        );
+        Ok(())
+    }
+}
+
+impl<'name, D: Digest, N: Borrow<[u8]> + From<&'name [u8]>> NamedVisitor<'name> for Hasher<D, N> {
+    fn start_directory(&mut self, name: Option<&'name [u8]>) -> Result<(), Error> {
+        self.open.push(OpenDirectory {
+            name: name.map(N::from),
+            children: Vec::new(),
+        });
+        Ok(())
+    }
+
+    fn symlink(&mut self, name: Option<&'name [u8]>, target: &[u8]) -> Result<(), Error> {
+        self.add(
+            name.map(N::from),
+            Hashed {
+                mode: Mode::Symlink,
+                hash: hash_blob::<D>(target),
+            },
+        );
+        Ok(())
+    }
+
+    fn regular(
+        &mut self,
+        name: Option<&'name [u8]>,
+        executable: bool,
+        len: u64,
+        contents: &mut dyn Read,
+    ) -> Result<(), Error> {
+        let mut blob = BlobWriter::new(HashSink::<D>::new(), len)?;
+        io::copy(contents, &mut blob)?;
+        self.add(
+            name.map(N::from),
+            Hashed {
+                mode: Mode::for_file(executable),
+                hash: blob.finish()?.finalize(),
+            },
+        );
+        Ok(())
+    }
+
+    fn regular_bytes(
+        &mut self,
+        name: Option<&'name [u8]>,
+        executable: bool,
+        contents: &[u8],
+    ) -> Result<(), Error> {
+        self.add(
+            name.map(N::from),
+            Hashed {
+                mode: Mode::for_file(executable),
+                hash: hash_blob::<D>(contents),
+            },
+        );
+        Ok(())
     }
 }
 
@@ -476,14 +604,13 @@ fn hash_node_at_depth<D: Digest>(node: &Node<'_>, depth: usize) -> Result<Hashed
 ///
 /// The body must be exactly the declared size.
 pub fn parse_object(bytes: &[u8]) -> Result<(ObjectType, &[u8]), Error> {
-    let kind = if bytes.starts_with(b"blob ") {
-        ObjectType::Blob
-    } else if bytes.starts_with(b"tree ") {
-        ObjectType::Tree
-    } else {
-        return Err(Error::BadHeader);
-    };
-    let rest = &bytes[5..];
+    let (kind, rest) = [ObjectType::Blob, ObjectType::Tree]
+        .into_iter()
+        .find_map(|kind| {
+            let rest = bytes.strip_prefix(kind.name().as_bytes())?;
+            rest.strip_prefix(b" ").map(|rest| (kind, rest))
+        })
+        .ok_or(Error::BadHeader)?;
     let end = rest.iter().position(|&b| b == 0).ok_or(Error::BadHeader)?;
     let digits = &rest[..end];
     let body = &rest[end + 1..];
@@ -580,183 +707,18 @@ impl<'a> Iterator for TreeEntries<'a> {
 
 /// Decode a tree object body into validated entries in Git order.
 pub fn decode_tree(body: &[u8], hash_len: usize) -> Result<Vec<TreeEntry<'_>>, Error> {
-    if hash_len != SHA1_LENGTH && hash_len != SHA256_LENGTH {
-        return Err(Error::HashLength {
-            expected: SHA1_LENGTH,
-            actual: hash_len,
-        });
-    }
+    validate_hash_len(hash_len)?;
     let entries = tree_entries(body, hash_len).collect::<Result<Vec<_>, _>>()?;
     validate_tree(&entries)?;
     Ok(entries)
-}
-
-/// Feed a `Write` into a digest without copying.
-struct DigestWriter<'a, D>(&'a mut D);
-
-impl<D: Digest> Write for DigestWriter<'_, D> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-pub use self::fs::hash_path;
-
-#[cfg(unix)]
-mod fs {
-    use std::ffi::OsStr;
-    use std::fs::File;
-    use std::io::{self, Read};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
-    use std::path::{Path, PathBuf};
-
-    use digest::Digest;
-    use rustix::fs::{AtFlags, Dir, FileType, Mode as OpenMode, OFlags};
-
-    use super::{
-        hash_blob, hash_tree, sort_entries, BlobWriter, DigestWriter, Error, Hashed, Mode,
-        TreeEntry, MAX_DEPTH,
-    };
-
-    /// Hash the file system tree at `path` as Git objects.
-    ///
-    /// This is `nix hash path --mode git` for a path: owner-execute decides
-    /// executability, symlinks become blobs of their target, and directory
-    /// entries are sorted into Git order. Traversal is descriptor-relative,
-    /// so a symlink swapped into the tree during hashing is not followed.
-    /// File contents are streamed rather than buffered.
-    pub fn hash_path<D: Digest>(path: &Path) -> Result<Hashed<D>, Error> {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if metadata.file_type().is_symlink() {
-            let target = std::fs::read_link(path)?;
-            return Ok(Hashed {
-                mode: Mode::Symlink,
-                hash: hash_blob::<D>(target.as_os_str().as_bytes()),
-            });
-        }
-        if !metadata.is_file() && !metadata.is_dir() {
-            return Err(Error::UnsupportedFileType(path.to_owned()));
-        }
-        let file = open(None, path.as_os_str(), metadata.is_dir())?;
-        let mut diagnostic = path.to_owned();
-        hash_opened::<D>(file, &mut diagnostic, 0)
-    }
-
-    fn hash_child<D: Digest>(
-        parent: &File,
-        name: &OsStr,
-        path: &mut PathBuf,
-        depth: usize,
-    ) -> Result<Hashed<D>, Error> {
-        let stat =
-            rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
-        match FileType::from_raw_mode(stat.st_mode) {
-            FileType::Symlink => {
-                let target =
-                    rustix::fs::readlinkat(parent, name, Vec::new()).map_err(io::Error::from)?;
-                Ok(Hashed {
-                    mode: Mode::Symlink,
-                    hash: hash_blob::<D>(target.as_bytes()),
-                })
-            }
-            FileType::RegularFile => {
-                hash_opened::<D>(open(Some(parent), name, false)?, path, depth)
-            }
-            FileType::Directory => hash_opened::<D>(open(Some(parent), name, true)?, path, depth),
-            _ => Err(Error::UnsupportedFileType(path.clone())),
-        }
-    }
-
-    fn hash_opened<D: Digest>(
-        mut file: File,
-        path: &mut PathBuf,
-        depth: usize,
-    ) -> Result<Hashed<D>, Error> {
-        let metadata = file.metadata()?;
-        if metadata.is_file() {
-            let len = metadata.len();
-            let executable = metadata.permissions().mode() & 0o100 != 0;
-            let mut hasher = D::new();
-            let mut blob = BlobWriter::new(DigestWriter(&mut hasher), len)?;
-            let copied = io::copy(&mut (&mut file).take(len), &mut blob)?;
-            if copied != len || file.take(1).read(&mut [0u8; 1])? != 0 {
-                return Err(Error::FileChanged(path.clone()));
-            }
-            blob.finish()?;
-            Ok(Hashed {
-                mode: if executable {
-                    Mode::Executable
-                } else {
-                    Mode::Regular
-                },
-                hash: hasher.finalize(),
-            })
-        } else if metadata.is_dir() {
-            if depth >= MAX_DEPTH {
-                return Err(Error::MaxDepth(MAX_DEPTH));
-            }
-            let names = read_names(&file)?;
-            let mut hashed = Vec::with_capacity(names.len());
-            for name in &names {
-                path.push(name);
-                let result = hash_child::<D>(&file, name, path, depth + 1);
-                path.pop();
-                hashed.push(result?);
-            }
-            let mut entries: Vec<TreeEntry<'_>> = names
-                .iter()
-                .zip(&hashed)
-                .map(|(name, hashed)| hashed.entry(name.as_bytes()))
-                .collect();
-            sort_entries(&mut entries);
-            Ok(Hashed {
-                mode: Mode::Directory,
-                hash: hash_tree::<D>(&entries)?,
-            })
-        } else {
-            Err(Error::UnsupportedFileType(path.clone()))
-        }
-    }
-
-    fn open(parent: Option<&File>, name: &OsStr, directory: bool) -> io::Result<File> {
-        let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        if directory {
-            flags |= OFlags::DIRECTORY;
-        }
-        match parent {
-            Some(parent) => rustix::fs::openat(parent, name, flags, OpenMode::empty()),
-            None => rustix::fs::open(name, flags, OpenMode::empty()),
-        }
-        .map(File::from)
-        .map_err(io::Error::from)
-    }
-
-    fn read_names(directory: &File) -> io::Result<Vec<std::ffi::OsString>> {
-        let entries = Dir::read_from(directory).map_err(io::Error::from)?;
-        let mut names = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(io::Error::from)?;
-            let bytes = entry.file_name().to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
-            names.push(OsStr::from_bytes(bytes).to_owned());
-        }
-        Ok(names)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use sha1::Sha1;
+
+    use crate::wire::MAX_DEPTH;
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -870,7 +832,7 @@ mod tests {
                     hash: &short
                 }]
             ),
-            Err(Error::HashLength { .. })
+            Err(Error::UnsupportedHashLength(19))
         ));
         let long = [0u8; SHA256_LENGTH];
         assert!(matches!(
@@ -1021,7 +983,7 @@ mod tests {
         ));
         assert!(matches!(
             decode_tree(&body, 16),
-            Err(Error::HashLength { .. })
+            Err(Error::UnsupportedHashLength(16))
         ));
     }
 
@@ -1060,6 +1022,22 @@ mod tests {
         let expected = hash_tree::<Sha1>(&[sub_dir.entry(b"sub-dir"), sub.entry(b"sub")]).unwrap();
         assert_eq!(hashed.hash, expected);
         assert!(hash_tree::<Sha1>(&[sub.entry(b"sub"), sub_dir.entry(b"sub-dir")]).is_err());
+    }
+
+    #[test]
+    fn streamed_and_in_memory_blobs_agree() {
+        let contents = b"streamed through the walker".repeat(1000);
+        let mut hasher = Hasher::<Sha1, Vec<u8>>::new();
+        hasher
+            .regular(None, true, contents.len() as u64, &mut &contents[..])
+            .unwrap();
+        assert_eq!(
+            hasher.finish(),
+            Hashed {
+                mode: Mode::Executable,
+                hash: hash_blob::<Sha1>(&contents),
+            }
+        );
     }
 
     #[test]

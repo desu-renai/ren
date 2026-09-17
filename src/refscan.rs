@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
-use crate::encoder::{encode_path, encode_tree, CaseHack, HashSink, Node};
+use crate::encoder::{encode_path, encode_tree, CaseHack, NarHash, NarHashSink, Node};
 use crate::nar::Error as NarError;
 
 /// Length of the Nix-base32 hash part at the start of a store-path name.
@@ -134,7 +134,7 @@ impl ReferencePattern {
 
     /// NAR hash, size, and candidate matches for a borrowed tree.
     pub fn scan_tree(&self, tree: &Node<'_>) -> Result<ReferenceScan, NarError> {
-        let mut writer = self.writer(HashSink::new());
+        let mut writer = self.writer(NarHashSink::new());
         encode_tree(&mut writer, tree)?;
         Ok(finish_nar_scan(writer))
     }
@@ -145,7 +145,7 @@ impl ReferencePattern {
     /// NAR bytes, and so both the hash and what the scanner sees. Pass
     /// [`CaseHack::native`] to reproduce Nix's own default.
     pub fn scan_path(&self, path: &Path, case_hack: CaseHack) -> Result<ReferenceScan, NarError> {
-        let mut writer = self.writer(HashSink::new());
+        let mut writer = self.writer(NarHashSink::new());
         encode_path(&mut writer, path, case_hack)?;
         Ok(finish_nar_scan(writer))
     }
@@ -335,9 +335,9 @@ pub struct ReferenceScan {
     pub matches: Vec<usize>,
 }
 
-fn finish_nar_scan(writer: ReferenceWriter<HashSink>) -> ReferenceScan {
+fn finish_nar_scan(writer: ReferenceWriter<NarHashSink>) -> ReferenceScan {
     let (hash_sink, scanner) = writer.into_parts();
-    let nar_hash = hash_sink.finish();
+    let nar_hash = NarHash::from_sink(hash_sink);
     ReferenceScan {
         nar_size: nar_hash.size,
         nar_sha256: nar_hash.sha256,
