@@ -1,20 +1,28 @@
 //! Restore NAR bytes to a filesystem tree, including Nix's macOS case hack.
+//!
+//! The decoding, case-hack numbering and directory stack are shared; how a
+//! directory is held and a child created in it is per platform (`sys`). On
+//! Unix children are created relative to directory descriptors. On Windows
+//! every directory on the stack is held open without `FILE_SHARE_DELETE`, so
+//! none of them can be renamed or replaced until the restore leaves it, and
+//! children are created by path beneath them.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-
-use rustix::fs::{Mode, OFlags};
 
 use crate::nar::{
     decode_events, decode_events_reader, CaseHack, Error, Event, FileContents, CASE_HACK_SUFFIX,
 };
 use crate::wire::describe_bytes;
+
+use sys::{
+    create_directory_at, create_regular_at, create_symlink_at, fold_name, name_from_bytes,
+    name_from_vec, open_parent, set_executable, Dir,
+};
 
 /// Restore a NAR at `destination`.
 ///
@@ -159,7 +167,7 @@ impl RestoreVisitor {
     fn with_place<T>(
         &mut self,
         name: Option<&[u8]>,
-        act: impl FnOnce(&fs::File, &OsStr) -> io::Result<T>,
+        act: impl FnOnce(&Dir, &OsStr) -> io::Result<T>,
     ) -> Result<T, Error> {
         let placed = match name {
             Some(name) => {
@@ -193,8 +201,7 @@ impl RestoreVisitor {
             } => {
                 let mut file = self.with_place(name, create_regular_at)?;
                 contents.write_to(&mut file)?;
-                let mode = if executable { 0o755 } else { 0o644 };
-                file.set_permissions(fs::Permissions::from_mode(mode))?;
+                set_executable(&file, executable)?;
             }
             Event::Symlink { name, target } => {
                 self.with_place(name, |parent, disk_name| {
@@ -211,60 +218,64 @@ impl RestoreVisitor {
 }
 
 struct RestoreRoot {
-    parent: fs::File,
+    parent: Dir,
     name: OsString,
 }
 
 impl RestoreRoot {
     fn new(destination: &Path) -> io::Result<Self> {
-        let destination_bytes = destination.as_os_str().as_bytes();
-        let end = destination_bytes
-            .iter()
-            .rposition(|&byte| byte != b'/')
-            .map_or(0, |position| position + 1);
-        let final_component = destination_bytes[..end]
-            .rsplit(|&byte| byte == b'/')
-            .next()
-            .unwrap_or_default();
-        if final_component.is_empty() || final_component == b"." || final_component == b".." {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "restore destination must end in a file name other than `.` or `..`",
-            ));
-        }
-
-        let name = destination.file_name().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "restore destination must end in a file name",
-            )
-        })?;
-        let parent_path = destination
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let parent = rustix::fs::open(
-            parent_path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map(fs::File::from)
-        .map_err(io::Error::from)?;
-        Ok(Self {
-            parent,
-            name: name.to_owned(),
-        })
+        let (parent, name) = open_parent(destination)?;
+        Ok(Self { parent, name })
     }
 }
 
+/// `destination`'s parent and final component, or an error when that
+/// component is missing, `.` or `..`.
+fn split_destination(destination: &Path) -> io::Result<(&Path, &OsStr)> {
+    use std::path::Component;
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "restore destination must end in a file name other than `.` or `..`",
+        )
+    };
+    // `file_name` would see through a trailing `..` or `.`; the last
+    // lexical component must itself be a name.
+    match destination.components().next_back() {
+        Some(Component::Normal(_)) => {}
+        _ => return Err(invalid()),
+    }
+    let ends_in_dot = {
+        let raw = destination.as_os_str().as_encoded_bytes();
+        let trimmed = raw
+            .iter()
+            .rposition(|&b| !std::path::is_separator(b as char))
+            .map_or(&raw[..0], |end| &raw[..=end]);
+        let last = trimmed
+            .rsplit(|&b| std::path::is_separator(b as char))
+            .next()
+            .unwrap_or_default();
+        last == b"." || last == b".."
+    };
+    if ends_in_dot {
+        return Err(invalid());
+    }
+    let name = destination.file_name().ok_or_else(invalid)?;
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok((parent, name))
+}
+
 struct DirectoryState {
-    directory: fs::File,
+    directory: Dir,
     /// Original archive names keyed as Nix's `strcasecmp` map sees them.
     names: BTreeMap<Vec<u8>, OriginalName>,
 }
 
 impl DirectoryState {
-    fn new(directory: fs::File) -> Self {
+    fn new(directory: Dir) -> Self {
         Self {
             directory,
             names: BTreeMap::new(),
@@ -277,7 +288,7 @@ impl DirectoryState {
         case_hack: CaseHack,
     ) -> Result<Cow<'a, OsStr>, Error> {
         if !case_hack.is_enabled() {
-            return Ok(Cow::Borrowed(OsStr::from_bytes(name)));
+            return name_from_bytes(name);
         }
 
         let folded = fold_name(name);
@@ -295,7 +306,7 @@ impl DirectoryState {
                     collisions: 0,
                 },
             );
-            return Ok(Cow::Borrowed(OsStr::from_bytes(name)));
+            return name_from_bytes(name);
         };
 
         let mut candidate = Vec::with_capacity(name.len() + CASE_HACK_SUFFIX.len() + 20);
@@ -311,35 +322,8 @@ impl DirectoryState {
             });
         }
 
-        Ok(Cow::Owned(OsString::from_vec(candidate)))
+        name_from_vec(candidate).map(Cow::Owned)
     }
-}
-
-fn create_directory_at(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
-    rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o777)).map_err(io::Error::from)?;
-    rustix::fs::openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::empty(),
-    )
-    .map(fs::File::from)
-    .map_err(io::Error::from)
-}
-
-fn create_regular_at(parent: &fs::File, name: &OsStr) -> io::Result<fs::File> {
-    rustix::fs::openat(
-        parent,
-        name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
-        Mode::from_raw_mode(0o666),
-    )
-    .map(fs::File::from)
-    .map_err(io::Error::from)
-}
-
-fn create_symlink_at(parent: &fs::File, name: &OsStr, target: &[u8]) -> io::Result<()> {
-    rustix::fs::symlinkat(OsStr::from_bytes(target), parent, name).map_err(io::Error::from)
 }
 
 struct OriginalName {
@@ -347,37 +331,254 @@ struct OriginalName {
     collisions: u64,
 }
 
-fn fold_name(name: &[u8]) -> Vec<u8> {
-    name.iter()
-        .map(|&byte| {
-            // SAFETY: `tolower` accepts EOF or any value representable as an
-            // unsigned char; converting a u8 to c_int satisfies that contract.
-            unsafe { libc::tolower(i32::from(byte)) as u8 }
-        })
-        .collect()
+#[cfg(unix)]
+mod sys {
+    use std::borrow::Cow;
+    use std::ffi::{OsStr, OsString};
+    use std::fs;
+    use std::io;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use rustix::fs::{Mode, OFlags};
+
+    use crate::nar::Error;
+
+    pub(super) type Dir = fs::File;
+
+    pub(super) fn open_parent(destination: &Path) -> io::Result<(Dir, OsString)> {
+        let (parent_path, name) = super::split_destination(destination)?;
+        let parent = rustix::fs::open(
+            parent_path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map(fs::File::from)
+        .map_err(io::Error::from)?;
+        Ok((parent, name.to_owned()))
+    }
+
+    pub(super) fn name_from_bytes(name: &[u8]) -> Result<Cow<'_, OsStr>, Error> {
+        Ok(Cow::Borrowed(OsStr::from_bytes(name)))
+    }
+
+    pub(super) fn name_from_vec(name: Vec<u8>) -> Result<OsString, Error> {
+        Ok(OsString::from_vec(name))
+    }
+
+    pub(super) fn create_directory_at(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+        rustix::fs::mkdirat(parent, name, Mode::from_raw_mode(0o777)).map_err(io::Error::from)?;
+        rustix::fs::openat(
+            parent,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map(fs::File::from)
+        .map_err(io::Error::from)
+    }
+
+    pub(super) fn create_regular_at(parent: &Dir, name: &OsStr) -> io::Result<fs::File> {
+        rustix::fs::openat(
+            parent,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_raw_mode(0o666),
+        )
+        .map(fs::File::from)
+        .map_err(io::Error::from)
+    }
+
+    pub(super) fn set_executable(file: &fs::File, executable: bool) -> io::Result<()> {
+        let mode = if executable { 0o755 } else { 0o644 };
+        file.set_permissions(fs::Permissions::from_mode(mode))
+    }
+
+    pub(super) fn create_symlink_at(parent: &Dir, name: &OsStr, target: &[u8]) -> io::Result<()> {
+        rustix::fs::symlinkat(OsStr::from_bytes(target), parent, name).map_err(io::Error::from)
+    }
+
+    pub(super) fn fold_name(name: &[u8]) -> Vec<u8> {
+        name.iter()
+            .map(|&byte| {
+                // SAFETY: `tolower` accepts EOF or any value representable as an
+                // unsigned char; converting a u8 to c_int satisfies that contract.
+                unsafe { libc::tolower(i32::from(byte)) as u8 }
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+
+        #[test]
+        fn directory_descriptor_prevents_symlink_redirection() {
+            let tmp = tempfile::tempdir().unwrap();
+            let parent = fs::File::open(tmp.path()).unwrap();
+            let directory = create_directory_at(&parent, OsStr::new("destination")).unwrap();
+
+            let destination = tmp.path().join("destination");
+            let moved = tmp.path().join("moved-destination");
+            let outside = tmp.path().join("outside");
+            fs::rename(&destination, &moved).unwrap();
+            fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &destination).unwrap();
+
+            let mut child = create_regular_at(&directory, OsStr::new("child")).unwrap();
+            child.write_all(b"anchored").unwrap();
+
+            assert_eq!(fs::read(moved.join("child")).unwrap(), b"anchored");
+            assert!(!outside.join("child").exists());
+        }
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Windows has no descriptor-relative creation in its documented API, so a
+/// directory is a path plus a handle held on it. The handle is opened
+/// without `FILE_SHARE_DELETE` and with `FILE_FLAG_OPEN_REPARSE_POINT`: the
+/// directory cannot be renamed, deleted or swapped for a junction while it is
+/// held, and NTFS refuses to rename any ancestor of an open handle, so a path
+/// built under a held directory always lands in it. Paths are canonical
+/// (verbatim `\\?\`), which also lifts the `MAX_PATH` limit.
+///
+/// Names must be valid Windows file names: UTF-8 (the NAR's names are
+/// bytes), none of `<>:"/\|?*` or control characters (a `:` would quietly
+/// write an alternate data stream), no trailing dot or space, no reserved
+/// device name. There is no executable bit to set.
+#[cfg(windows)]
+mod sys {
+    use std::borrow::Cow;
+    use std::ffi::{OsStr, OsString};
+    use std::fs;
+    use std::io;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
 
-    #[test]
-    fn directory_descriptor_prevents_symlink_redirection() {
-        let tmp = tempfile::tempdir().unwrap();
-        let parent = fs::File::open(tmp.path()).unwrap();
-        let directory = create_directory_at(&parent, OsStr::new("destination")).unwrap();
+    use crate::nar::Error;
+    use crate::wire::describe_bytes;
 
-        let destination = tmp.path().join("destination");
-        let moved = tmp.path().join("moved-destination");
-        let outside = tmp.path().join("outside");
-        fs::rename(&destination, &moved).unwrap();
-        fs::create_dir(&outside).unwrap();
-        std::os::unix::fs::symlink(&outside, &destination).unwrap();
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-        let mut child = create_regular_at(&directory, OsStr::new("child")).unwrap();
-        child.write_all(b"anchored").unwrap();
+    pub(super) struct Dir {
+        path: PathBuf,
+        _held: fs::File,
+    }
 
-        assert_eq!(fs::read(moved.join("child")).unwrap(), b"anchored");
-        assert!(!outside.join("child").exists());
+    /// Opens `path` as a held directory; fails on anything else, a junction
+    /// or symlink included.
+    fn hold(path: PathBuf) -> io::Result<Dir> {
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        let attributes = held.metadata()?.file_attributes();
+        if attributes & FILE_ATTRIBUTE_DIRECTORY == 0
+            || attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("{} is not a plain directory", path.display()),
+            ));
+        }
+        Ok(Dir { path, _held: held })
+    }
+
+    pub(super) fn open_parent(destination: &Path) -> io::Result<(Dir, OsString)> {
+        let (parent_path, name) = super::split_destination(destination)?;
+        if let Some(name) = name.to_str() {
+            if !is_valid_name(name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name:?} is not a valid Windows file name"),
+                ));
+            }
+        }
+        // The caller's parent may itself be reached through a junction;
+        // resolve it once, then hold the real directory.
+        let parent = hold(fs::canonicalize(parent_path)?)?;
+        Ok((parent, name.to_owned()))
+    }
+
+    pub(super) fn name_from_bytes(name: &[u8]) -> Result<Cow<'_, OsStr>, Error> {
+        match std::str::from_utf8(name) {
+            Ok(text) if is_valid_name(text) => Ok(Cow::Borrowed(OsStr::new(text))),
+            _ => Err(Error::InvalidName(describe_bytes(name))),
+        }
+    }
+
+    pub(super) fn name_from_vec(name: Vec<u8>) -> Result<OsString, Error> {
+        name_from_bytes(&name).map(Cow::into_owned)
+    }
+
+    pub(super) fn is_valid_name(name: &str) -> bool {
+        const RESERVED: &[&str] = &[
+            "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3",
+            "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1",
+            "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+        ];
+        // Windows ignores an extension and trailing spaces when it looks for
+        // a device name: `nul.txt` and `CON .x` are devices too.
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(' ');
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.chars().any(|c| {
+                c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            })
+            && !name.ends_with(['.', ' '])
+            && !RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem))
+    }
+
+    pub(super) fn create_directory_at(parent: &Dir, name: &OsStr) -> io::Result<Dir> {
+        let path = parent.path.join(name);
+        fs::create_dir(&path)?;
+        hold(path)
+    }
+
+    pub(super) fn create_regular_at(parent: &Dir, name: &OsStr) -> io::Result<fs::File> {
+        // CREATE_NEW: fails on anything already there, a link included, and
+        // with OPEN_REPARSE_POINT never follows one.
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(parent.path.join(name))
+    }
+
+    pub(super) fn set_executable(_file: &fs::File, _executable: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Windows symlinks are typed. The type follows what the target is when
+    /// the link is made: a directory link if it resolves to an existing
+    /// directory, a file link otherwise (including a target restored later).
+    /// Making one needs Developer Mode or `SeCreateSymbolicLinkPrivilege`.
+    pub(super) fn create_symlink_at(parent: &Dir, name: &OsStr, target: &[u8]) -> io::Result<()> {
+        let target = std::str::from_utf8(target)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "symlink target is not UTF-8"))?
+            .replace('/', "\\");
+        let link = parent.path.join(name);
+        if parent.path.join(&target).is_dir() {
+            std::os::windows::fs::symlink_dir(&target, &link)
+        } else {
+            std::os::windows::fs::symlink_file(&target, &link)
+        }
+    }
+
+    pub(super) fn fold_name(name: &[u8]) -> Vec<u8> {
+        name.to_ascii_lowercase()
     }
 }

@@ -4,7 +4,6 @@ mod dec;
 mod encoder;
 pub mod git;
 mod refscan;
-#[cfg(unix)]
 mod restore;
 mod walk;
 mod wire;
@@ -56,9 +55,7 @@ pub mod nar {
         ReferencePattern, ReferencePatternError, ReferenceScan, ReferenceScanner, ReferenceWriter,
         REFERENCE_LENGTH,
     };
-    #[cfg(unix)]
     pub use crate::restore::{restore, restore_reader};
-    #[cfg(unix)]
     #[allow(deprecated)]
     pub use crate::restore::{
         restore_path, restore_path_with_case_hack, restore_reader_with_case_hack,
