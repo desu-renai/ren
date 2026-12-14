@@ -46,6 +46,9 @@ pub struct Manifest {
     /// Declared apps (see `ren apps`).
     #[serde(default)]
     pub apps: Option<Apps>,
+    /// The hub (commands and theme, see `hub`) while this generation is current.
+    #[serde(default)]
+    pub hub: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,7 +153,7 @@ impl Manifest {
         let includes = self.includes.iter().map(|i| i.src.as_str());
         let merges = self.merges.iter().map(|m| m.src.as_str());
         let apps = self.apps.iter().flat_map(|a| std::iter::once(a.manifest.as_str()).chain(a.winget.as_deref()));
-        files.chain(profiles).chain(includes).chain(merges).chain(apps)
+        files.chain(profiles).chain(includes).chain(merges).chain(apps).chain(self.hub.as_deref())
     }
 }
 

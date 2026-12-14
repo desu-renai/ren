@@ -45,12 +45,16 @@
             rust.targets.x86_64-unknown-linux-gnu.stable.rust-std
           ];
           craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
-          # Cargo and Rust files, and the README nix-archive's lib.rs includes as its docs.
+          # Cargo and Rust files, the README nix-archive's lib.rs includes as its
+          # docs, and the command names the Home Manager module shares with ren.
           src = lib.cleanSourceWith {
             src = ./.;
             name = "source";
             filter =
-              path: type: craneLib.filterCargoSources path type || lib.hasSuffix "/nix-archive/README.md" path;
+              path: type:
+              craneLib.filterCargoSources path type
+              || lib.hasSuffix "/nix-archive/README.md" path
+              || lib.hasSuffix "/nix/native-commands.json" path;
           };
           common = {
             inherit src;
@@ -138,6 +142,90 @@
             nix-archive-test = craneLib.cargoTest (
               narArgs // { cargoArtifacts = craneLib.buildDepsOnly narArgs; }
             );
+            # programs.ren evaluated (stand-ins for Home Manager's own options)
+            # and the ren it makes run: hub commands, `ren hub`, the help text.
+            hub-module =
+              let
+                stub = {
+                  options = {
+                    assertions = lib.mkOption {
+                      type = lib.types.listOf lib.types.unspecified;
+                      default = [ ];
+                    };
+                    home.packages = lib.mkOption {
+                      type = lib.types.listOf lib.types.package;
+                      default = [ ];
+                    };
+                    home.file = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.anything;
+                      default = { };
+                    };
+                    xdg.configFile = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.anything;
+                      default = { };
+                    };
+                  };
+                };
+                eval =
+                  ren:
+                  lib.evalModules {
+                    specialArgs = { inherit pkgs; };
+                    modules = [
+                      stub
+                      self.homeModules.default
+                      {
+                        programs.ren = ren // {
+                          enable = true;
+                        };
+                      }
+                    ];
+                  };
+                failed = ren: map (a: a.message) (lib.filter (a: !a.assertion) (eval ren).config.assertions);
+                good =
+                  (eval {
+                    title = "test hub";
+                    theme.header = "bold #ff79c6";
+                    commands.greet = {
+                      description = "Say hello";
+                      script = ''echo "hello $1"'';
+                    };
+                    commands.where = {
+                      exec = [
+                        "echo"
+                        "from-exec"
+                      ];
+                      group = "Fleet";
+                    };
+                  }).config.programs.ren;
+              in
+              assert failed { } == [ ];
+              assert
+                lib.length (failed {
+                  commands.switch.exec = [ "x" ];
+                }) == 1;
+              assert
+                lib.length (failed {
+                  commands.Bad.script = "x";
+                }) == 1;
+              assert
+                lib.length (failed {
+                  commands.both = {
+                    exec = [ "x" ];
+                    script = "x";
+                  };
+                }) == 1;
+              pkgs.runCommand "ren-hub-module" { } ''
+                export HOME=$TMPDIR
+                ren=${lib.getExe good.finalPackage}
+                $ren hub | tee hub.txt
+                grep -q '== test hub' hub.txt
+                grep -q 'Fleet:' hub.txt
+                grep -q 'greet  Say hello' hub.txt
+                test "$($ren greet world)" = "hello world"
+                test "$($ren where x)" = "from-exec x"
+                $ren --help | grep -q 'Fleet (hub):'
+                touch $out
+              '';
           }
           // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             # Where the Windows code (registry, UAC, NTFS restore) actually compiles.
@@ -190,5 +278,9 @@
       checks = lib.mapAttrs (_: s: s.checks) all;
       devShells = lib.mapAttrs (_: s: s.devShells) all;
       formatter = forAll (pkgs: pkgs.nixfmt);
+      homeModules = {
+        ren = import ./nix/home-module.nix self;
+        default = self.homeModules.ren;
+      };
     };
 }

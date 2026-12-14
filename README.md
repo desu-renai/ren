@@ -15,11 +15,35 @@ includes and apps.
 | `ren init` | Write `config.toml`: the host, the flake, the SSH builder, an optional cache. |
 | `ren switch` | Build and activate. `--dry-run` shows what would change. |
 | `ren build` | Build (and on Windows download) without activating. |
+| `ren update [INPUT...]` | Update the flake's inputs: only `flake.lock` changes. |
+| `ren upgrade` | `update`, then `switch`. |
 | `ren rollback [N]` | Activate the previous generation, or generation N. |
 | `ren generations` / `ren gc` | List generations; delete old ones (`--keep N`). |
 | `ren apps apply` / `drift` | Windows: install declared apps, remove retired ones; report the difference from what is installed. |
+| `ren hub` | Your own commands, declared in Nix (below). |
 
-Any other command goes to nh (or `passthrough` in `config.toml`).
+A command line goes to the first of: ren's own commands, your hub's, and
+`nix` (with flakes on): `ren search nixpkgs ripgrep`, `ren develop`, `ren
+repl`. `passthrough` in `config.toml` changes the last.
+
+## Your hub, in Nix
+
+ren's Home Manager module (`homeModules.default`) declares commands and a
+theme; `ren <name>` runs one, `ren hub` lists them, `ren --help` shows them.
+
+```nix
+programs.ren = {
+  enable = true;
+  title = "my hub";
+  theme = { header = "bold #ff79c6"; accent = "bright-cyan"; muted = "dim"; prefix = "» "; };
+  commands.deploy = { description = "Deploy a machine"; exec = [ "hub" "deploy" ]; group = "Fleet"; };
+  commands.hello = { description = "Greet"; script = ''echo "hello ''${1:-world}"''; };
+};
+```
+
+Styles are words: `bold`, `dim`, `italic`, `underline`, a colour (`cyan`,
+`bright-magenta`, `#rrggbb`) and `on <colour>`. The theme colours all of
+ren's output.
 
 ## Build
 

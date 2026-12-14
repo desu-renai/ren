@@ -1,27 +1,30 @@
 //! ren: one config, three OSes. `ren switch` builds and activates this
 //! machine's configuration from one flake on NixOS, nix-darwin and native
-//! Windows. Commands ren does not have natively are handed to nh.
+//! Windows. A command line goes to the first of: ren's own commands, the
+//! hub's (declared in Nix, see `hub`), and `nix`.
 
 mod activate;
 mod apps;
 mod config;
 mod fetch;
 mod generation;
+mod hub;
 mod merge;
 mod nix;
 mod paths;
+mod switch;
 mod ui;
 mod unix;
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail, ensure};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, ensure};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 use crate::config::Config;
-use crate::generation::{Manifest, State, Store};
+use crate::generation::{Manifest, Store};
 
 #[derive(Parser)]
 #[command(version, about, long_about = None)]
@@ -43,6 +46,14 @@ enum Cmd {
     },
     /// Build (and on Windows download) the configuration without activating it.
     Build {
+        #[arg(last = true)]
+        extra: Vec<OsString>,
+    },
+    /// Update the flake's inputs (all, or the ones named): its flake.lock.
+    Update { inputs: Vec<String> },
+    /// Update, then switch.
+    Upgrade {
+        /// Passed on to nh (Linux and macOS).
         #[arg(last = true)]
         extra: Vec<OsString>,
     },
@@ -81,7 +92,9 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Anything else goes to nh (or the configured passthrough).
+    /// The hub's commands and theme (declared in Nix: programs.ren).
+    Hub,
+    /// Anything else goes to nix (or the configured passthrough).
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -122,7 +135,7 @@ pub fn store_path_hash(path: &str) -> Result<&str> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    match start(std::env::args_os().collect()) {
         Ok(code) => ExitCode::from(code.clamp(0, 255) as u8),
         Err(e) => {
             ui::error(&format!("{e:#}"));
@@ -131,27 +144,98 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<i32> {
+/// Generations (and with them the Windows way of switching) are ren's own on
+/// Windows. Elsewhere this is for testing generations against a scratch home.
+fn windows_mode() -> bool {
+    cfg!(windows) || std::env::var_os("REN_WINDOWS_MODE").is_some()
+}
+
+/// ren's own command names, which hub commands may not take.
+fn native_names() -> Vec<String> {
+    let cli = Cli::command();
+    cli.get_subcommands().map(|c| c.get_name().to_string()).chain(["help".to_string()]).collect()
+}
+
+fn start(args: Vec<OsString>) -> Result<i32> {
+    let names = native_names();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let hub = load_hub(&names);
+    if let Some(h) = &hub {
+        ui::set_theme(h.theme.styles()?);
+        if let Some(name) = args.get(1).and_then(|a| a.to_str())
+            && let Some(cmd) = h.commands.get(name)
+        {
+            return hub::run(name, cmd, &args[2..]);
+        }
+    }
+    let mut command = Cli::command();
+    if let Some(h) = hub.as_ref().filter(|h| !h.commands.is_empty()) {
+        command = command.after_help(h.help());
+    }
+    let cli = Cli::from_arg_matches(&command.get_matches_from(args))?;
+    run(cli, hub.as_ref())
+}
+
+/// The hub, if there is one. A broken one is reported and left out, so ren
+/// itself (`ren switch` to a fixed generation) still works.
+fn load_hub(native: &[&str]) -> Option<hub::Hub> {
+    let path = match hub::locate(generation_hub) {
+        Ok(p) => p?,
+        Err(e) => {
+            ui::warn(&format!("no hub: {e:#}"));
+            return None;
+        }
+    };
+    hub::Hub::load(&path, native).map_err(|e| ui::warn(&format!("ignoring the hub: {e:#}"))).ok()
+}
+
+/// The current Windows generation's hub file.
+fn generation_hub() -> Option<PathBuf> {
+    if !windows_mode() {
+        return None;
+    }
+    let store = store().ok()?;
+    let dir = store.gen_dir(store.load_state().ok()?.current?);
+    let m = Manifest::load(&dir).ok()?;
+    Some(dir.join(m.hub?))
+}
+
+fn switch(cfg: &Config, dry_run: bool, extra: Vec<OsString>) -> Result<i32> {
+    if !windows_mode() {
+        return unix::nh_verb(cfg, "switch", &with_dry(dry_run, extra));
+    }
+    let (store, mut state, n) = switch::fetch_generation(cfg)?;
+    switch::activate_generation(&store, &mut state, n, dry_run)?;
+    if !dry_run {
+        let removed = store.gc(&mut state, cfg.keep.unwrap_or(5).max(1))?;
+        store.save_state(&state)?;
+        if !removed.is_empty() {
+            println!("Removed old generations: {removed:?}");
+        }
+    }
+    Ok(0)
+}
+
+fn run(cli: Cli, hub: Option<&hub::Hub>) -> Result<i32> {
     let cfg = Config::load()?;
-    // Windows mode on other systems is for testing generations against a scratch home.
-    let native = cfg!(windows) || std::env::var_os("REN_WINDOWS_MODE").is_some();
+    let native = windows_mode();
     match cli.command {
-        Cmd::Switch { dry_run, extra } if !native => unix::nh_verb(&cfg, "switch", &with_dry(dry_run, extra)),
+        Cmd::Switch { dry_run, extra } => switch(&cfg, dry_run, extra),
         Cmd::Build { extra } if !native => unix::nh_verb(&cfg, "build", &extra),
-        Cmd::Switch { dry_run, .. } => {
-            let (store, mut state, n) = fetch_generation(&cfg)?;
-            activate_generation(&store, &mut state, n, dry_run)?;
-            if !dry_run {
-                let removed = store.gc(&mut state, cfg.keep.unwrap_or(5).max(1))?;
-                store.save_state(&state)?;
-                if !removed.is_empty() {
-                    println!("Removed old generations: {removed:?}");
-                }
+        Cmd::Update { inputs } => unix::update(&cfg, &inputs),
+        Cmd::Upgrade { extra } => match unix::update(&cfg, &[])? {
+            0 => switch(&cfg, false, extra),
+            failed => Ok(failed),
+        },
+        Cmd::Hub => {
+            match hub {
+                Some(h) => ui::hub(h),
+                None => println!("No hub: declare programs.ren.commands (ren's Home Manager module) or set $REN_HUB."),
             }
             Ok(0)
         }
         Cmd::Build { .. } => {
-            let (store, _, n) = fetch_generation(&cfg)?;
+            let (store, _, n) = switch::fetch_generation(&cfg)?;
             println!("{}", store.gen_dir(n).display());
             Ok(0)
         }
@@ -172,7 +256,7 @@ fn run(cli: Cli) -> Result<i32> {
                 }
             };
             ensure!(store.gen_dir(n).is_dir(), "generation {n} is not on this machine");
-            activate_generation(&store, &mut state, n, false)?;
+            switch::activate_generation(&store, &mut state, n, false)?;
             Ok(0)
         }
         Cmd::Generations => {
@@ -194,7 +278,7 @@ fn run(cli: Cli) -> Result<i32> {
         }
         Cmd::Gc { keep } => {
             if !native && keep.is_none() {
-                return unix::passthrough(&cfg, &["clean".into(), "all".into()]);
+                return unix::nh(&["clean".into(), "all".into()]);
             }
             let store = store()?;
             let mut state = store.load_state()?;
@@ -224,7 +308,7 @@ fn run(cli: Cli) -> Result<i32> {
             let manifest = Manifest::load(&dir)?;
             let store = store()?;
             let mut state = store.load_state()?;
-            let ok = report(activate_dir(&dir, &manifest, &mut state, dry_run));
+            let ok = switch::report(switch::activate_dir(&dir, &manifest, &mut state, dry_run));
             if !dry_run {
                 store.save_state(&state)?;
             }
@@ -243,63 +327,6 @@ fn with_dry(dry_run: bool, mut extra: Vec<OsString>) -> Vec<OsString> {
 
 fn store() -> Result<Store> {
     Ok(Store::new(paths::data_dir()?))
-}
-
-/// Builds on the builder, downloads and unpacks; reuses a generation already
-/// unpacked from the same store path.
-fn fetch_generation(cfg: &Config) -> Result<(Store, State, u32)> {
-    let resolved = fetch::resolve(cfg)?;
-    let store = store()?;
-    let mut state = store.load_state()?;
-    if let Some(n) = store.find(&state, &resolved.store_path) {
-        println!("{} is generation {n}", resolved.store_path);
-        return Ok((store, state, n));
-    }
-    let nar = fetch::download(cfg, &resolved)?;
-    let n = store.add(&mut state, Some(resolved.store_path.clone()), |dir| nix::nar::unpack(&nar, dir))?;
-    store.save_state(&state)?;
-    ui::success(&format!("Unpacked generation {n}"));
-    Ok((store, state, n))
-}
-
-fn activate_generation(store: &Store, state: &mut State, n: u32, dry_run: bool) -> Result<()> {
-    let dir = store.gen_dir(n);
-    let manifest = Manifest::load(&dir)?;
-    let ok = report(activate_dir(&dir, &manifest, state, dry_run));
-    if dry_run {
-        return Ok(());
-    }
-    state.current = Some(n);
-    store.save_state(state)?;
-    if !ok {
-        bail!("generation {n} is active, but some files could not be written (see above)");
-    }
-    ui::success(&format!("Generation {n} is active"));
-    if manifest.apps.is_some() {
-        println!("Run `ren apps apply` to install its applications.");
-    }
-    Ok(())
-}
-
-fn activate_dir(dir: &Path, manifest: &Manifest, state: &mut State, dry_run: bool) -> activate::Outcome {
-    activate::Activation { gen_dir: dir, manifest, lookup: &paths::env_lookup, dry_run }.run(state)
-}
-
-fn report(out: activate::Outcome) -> bool {
-    for p in &out.written {
-        println!("  wrote   {}", p.display());
-    }
-    for p in &out.backups {
-        println!("  backup  {}", p.display());
-    }
-    for p in &out.removed {
-        println!("  removed {}", p.display());
-    }
-    println!("  {} file(s) already up to date", out.unchanged);
-    for f in &out.failures {
-        ui::error(f);
-    }
-    out.failures.is_empty()
 }
 
 /// The current generation's app list and WinGet configuration.
@@ -347,7 +374,15 @@ mod tests {
 
     #[test]
     fn cli_is_consistent() {
-        use clap::CommandFactory;
         Cli::command().debug_assert();
+    }
+
+    /// The Home Manager module refuses hub commands with these names.
+    #[test]
+    fn nix_knows_the_native_commands() {
+        let listed: Vec<String> = serde_json::from_str(include_str!("../nix/native-commands.json")).unwrap();
+        let mut names = native_names();
+        names.sort();
+        assert_eq!(listed, names, "update nix/native-commands.json");
     }
 }

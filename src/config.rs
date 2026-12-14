@@ -29,8 +29,8 @@ pub struct Config {
     pub cache: Option<Cache>,
     /// Generations to keep after a switch (the current one always stays).
     pub keep: Option<usize>,
-    /// What runs commands ren does not have itself. Default: `nh` on Linux
-    /// and macOS; none on Windows.
+    /// What runs commands that are neither ren's nor the hub's. Default: `nix`
+    /// (with flakes on); `""` turns passthrough off.
     pub passthrough: Option<String>,
 }
 
