@@ -38,11 +38,34 @@ pub fn nh(args: &[OsString]) -> Result<i32> {
     status(Command::new("nh").args(args), "nh")
 }
 
+/// The Nix ren runs: `nix.exe` beside `ren.exe` (the flake's `nix-windows`
+/// folder unpacked next to it), else `nix` on PATH.
+pub fn nix_program() -> PathBuf {
+    let name = if cfg!(windows) { "nix.exe" } else { "nix" };
+    std::env::current_exe()
+        .ok()
+        .and_then(|me| Some(me.parent()?.join(name)))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("nix"))
+}
+
 /// `nix` with flakes on, whatever nix.conf says.
+pub fn nix_command() -> Command {
+    let nix = nix_program();
+    let mut c = Command::new(&nix);
+    c.args(["--extra-experimental-features", "nix-command flakes"]);
+    // nix-windows carries its CA bundle: OpenSSL does not read the Windows store.
+    let bundle = nix.parent().map(|d| d.join("ca-bundle.crt")).filter(|b| b.is_file());
+    if let Some(b) = bundle
+        && std::env::var_os("NIX_SSL_CERT_FILE").is_none()
+    {
+        c.env("NIX_SSL_CERT_FILE", b);
+    }
+    c
+}
+
 pub fn nix(args: &[OsString]) -> Result<i32> {
-    let mut c = Command::new("nix");
-    c.args(["--extra-experimental-features", "nix-command flakes"]).args(args);
-    status(&mut c, "nix")
+    status(nix_command().args(args), "nix")
 }
 
 /// A command ren does not have: to `nix`, or the configured passthrough.
@@ -75,7 +98,7 @@ pub fn update(cfg: &Config, inputs: &[String]) -> Result<i32> {
 
 /// The flake as a directory here: `flake` from config.toml when it is local,
 /// else nh's variables, else /etc/nixos on NixOS.
-fn local_flake(cfg: &Config, env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+pub fn local_flake(cfg: &Config, env: &dyn Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
     if let Some(flake) = &cfg.flake {
         return local_path(flake, env)
             .with_context(|| format!("`ren update` needs a flake on this machine; {flake:?} is not a local path"));
@@ -99,7 +122,7 @@ fn local_flake(cfg: &Config, env: &dyn Fn(&str) -> Option<OsString>) -> Result<P
 
 /// `/x`, `C:\x`, `~/x`, `./x`, `path:/x`, `git+file:///x?ref=…` (and
 /// `git+file:///C:/x`) as a directory on this machine.
-fn local_path(reference: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+pub fn local_path(reference: &str, env: &dyn Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let r = reference.strip_prefix("path:").or_else(|| reference.strip_prefix("git+file:")).unwrap_or(reference);
     let r = r.split(['?', '#']).next().unwrap_or(r);
     let r = r.strip_prefix("//").unwrap_or(r);

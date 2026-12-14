@@ -157,7 +157,7 @@ impl Manifest {
     }
 }
 
-fn safe_relative(p: &str) -> bool {
+pub fn safe_relative(p: &str) -> bool {
     !p.is_empty()
         && !p.starts_with(['/', '\\'])
         && !p.contains(':')

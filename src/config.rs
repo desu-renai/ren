@@ -5,8 +5,8 @@
 //! host = "desktop"                               # windowsConfigurations.<host>
 //! flake = "github:me/nixos-config"
 //!
-//! [ssh]                                          # a machine with Nix that builds it
-//! host = "builder"
+//! [ssh]                                          # optional: a machine with Nix that builds it;
+//! host = "builder"                               # without it, Nix here evaluates it (eval.rs)
 //!
 //! [cache]                                        # optional: download from here first
 //! url = "https://cache.example.org"
@@ -75,19 +75,30 @@ impl Config {
         Ok(path)
     }
 
-    /// `<flake>#windowsConfigurations.<host>`.
-    pub fn installable(&self) -> Result<String> {
-        let (Some(flake), Some(host)) = (&self.flake, &self.host) else {
+    /// The flake and host to evaluate here; the host is a plain attribute name.
+    pub fn target(&self) -> Result<(&str, &str)> {
+        let (Some(flake), Some(host)) = (self.flake.as_deref(), self.host.as_deref()) else {
             anyhow::bail!("no flake or host configured; run `ren init` first");
         };
-        // The reference crosses a remote shell; keep it to what needs no escaping.
-        let ok = |s: &str| !s.is_empty() && !s.contains(['\'', '\\', '\n', '\r', '\0']);
-        ensure!(ok(flake) && ok(host), "flake and host must not contain quotes, backslashes or newlines");
+        ensure!(!flake.is_empty() && !flake.contains(['\n', '\r', '\0']), "flake {flake:?} is not a flake reference");
         ensure!(
-            host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
+            !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
             "host {host:?} is not a plain attribute name"
         );
+        Ok((flake, host))
+    }
+
+    /// `<flake>#windowsConfigurations.<host>`, for the SSH builder.
+    pub fn installable(&self) -> Result<String> {
+        let (flake, host) = self.target()?;
+        // The reference crosses a remote shell; keep it to what needs no escaping.
+        ensure!(!flake.contains(['\'', '\\']), "over SSH the flake must not contain quotes or backslashes");
         Ok(format!("{flake}#windowsConfigurations.{host}"))
+    }
+
+    /// What `ren init` may write: a target ren can use the way it is configured.
+    pub fn check(&self) -> Result<()> {
+        if self.ssh.is_some() { self.installable().map(drop) } else { self.target().map(drop) }
     }
 }
 
@@ -114,6 +125,12 @@ mod tests {
         let c = Config { host: Some("a b".into()), flake: Some("github:a/b".into()), ..Default::default() };
         assert!(c.installable().is_err());
         assert!(Config::default().installable().is_err());
+        // A Windows path is a fine flake to evaluate here; only SSH needs it unescaped.
+        let mut c = Config { host: Some("desktop".into()), flake: Some("C:\\cfg".into()), ..Default::default() };
+        assert_eq!(c.target().unwrap(), ("C:\\cfg", "desktop"));
+        assert!(c.check().is_ok());
+        c.ssh = Some(Ssh { host: "b".into() });
+        assert!(c.check().is_err());
     }
 
     #[test]

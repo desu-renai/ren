@@ -1,5 +1,5 @@
-//! Switching on Windows: a generation is fetched (built on the builder, or
-//! taken from the cache), unpacked, and activated.
+//! Switching on Windows: a generation is evaluated here with native Nix (or,
+//! with an `[ssh]` builder, built there and fetched), then activated.
 
 use std::path::Path;
 
@@ -7,11 +7,15 @@ use anyhow::{Result, bail};
 
 use crate::config::Config;
 use crate::generation::{Manifest, State, Store};
-use crate::{activate, fetch, nix, paths, store, ui};
+use crate::{activate, eval, fetch, nix, paths, store, ui};
 
-/// Builds on the builder, downloads and unpacks; reuses a generation already
-/// unpacked from the same store path.
+/// The configuration as a generation: evaluated here with Nix on this machine,
+/// or, with an `[ssh]` builder configured, built there, downloaded and
+/// unpacked. A generation made from the same evaluation or store path is reused.
 pub fn fetch_generation(cfg: &Config) -> Result<(Store, State, u32)> {
+    if cfg.ssh.is_none() {
+        return evaluate_generation(cfg);
+    }
     let resolved = fetch::resolve(cfg)?;
     let store = store()?;
     let mut state = store.load_state()?;
@@ -23,6 +27,20 @@ pub fn fetch_generation(cfg: &Config) -> Result<(Store, State, u32)> {
     let n = store.add(&mut state, Some(resolved.store_path.clone()), |dir| nix::nar::unpack(&nar, dir))?;
     store.save_state(&state)?;
     ui::success(&format!("Unpacked generation {n}"));
+    Ok((store, state, n))
+}
+
+fn evaluate_generation(cfg: &Config) -> Result<(Store, State, u32)> {
+    let ev = eval::evaluate(cfg)?;
+    let store = store()?;
+    let mut state = store.load_state()?;
+    if let Some(n) = store.find(&state, &ev.identity) {
+        println!("Unchanged: generation {n}");
+        return Ok((store, state, n));
+    }
+    let n = store.add(&mut state, Some(ev.identity), |dir| ev.generation.write(dir))?;
+    store.save_state(&state)?;
+    ui::success(&format!("Wrote generation {n}"));
     Ok((store, state, n))
 }
 

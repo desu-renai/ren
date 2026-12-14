@@ -5,13 +5,16 @@
 
 mod activate;
 mod apps;
+mod cli;
 mod config;
+mod eval;
 mod fetch;
 mod generation;
 mod hub;
 mod merge;
 mod nix;
 mod paths;
+mod status;
 mod switch;
 mod ui;
 mod unix;
@@ -21,101 +24,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, ensure};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches};
 
+use crate::cli::{AppsCmd, Cli, Cmd};
 use crate::config::Config;
 use crate::generation::{Manifest, Store};
-
-#[derive(Parser)]
-#[command(version, about, long_about = None)]
-struct Cli {
-    #[command(subcommand)]
-    command: Cmd,
-}
-
-#[derive(Subcommand)]
-enum Cmd {
-    /// Build this machine's configuration and activate it.
-    Switch {
-        /// Show what would change without changing it.
-        #[arg(long)]
-        dry_run: bool,
-        /// Passed on to nh (Linux and macOS).
-        #[arg(last = true)]
-        extra: Vec<OsString>,
-    },
-    /// Build (and on Windows download) the configuration without activating it.
-    Build {
-        #[arg(last = true)]
-        extra: Vec<OsString>,
-    },
-    /// Update the flake's inputs (all, or the ones named): its flake.lock.
-    Update { inputs: Vec<String> },
-    /// Update, then switch.
-    Upgrade {
-        /// Passed on to nh (Linux and macOS).
-        #[arg(last = true)]
-        extra: Vec<OsString>,
-    },
-    /// Activate the previous generation, or generation N.
-    Rollback { generation: Option<u32> },
-    /// List the generations on this machine.
-    Generations,
-    /// Delete old generations.
-    Gc {
-        /// How many to keep (the current one always stays).
-        #[arg(long)]
-        keep: Option<usize>,
-    },
-    /// Write config.toml: what to build, and where.
-    Init {
-        /// windowsConfigurations.<HOST>.
-        #[arg(long)]
-        host: Option<String>,
-        #[arg(long)]
-        flake: Option<String>,
-        /// A machine with Nix that builds generations (ssh destination).
-        #[arg(long)]
-        ssh: Option<String>,
-        #[arg(long, requires = "cache_key")]
-        cache_url: Option<String>,
-        #[arg(long)]
-        cache_key: Vec<String>,
-    },
-    /// Windows applications from the current generation.
-    #[command(subcommand)]
-    Apps(AppsCmd),
-    /// Activate an unpacked generation directory (for testing generations).
-    #[command(hide = true)]
-    Activate {
-        dir: PathBuf,
-        #[arg(long)]
-        dry_run: bool,
-    },
-    /// The hub's commands and theme (declared in Nix: programs.ren).
-    Hub,
-    /// Anything else goes to nix (or the configured passthrough).
-    #[command(external_subcommand)]
-    External(Vec<OsString>),
-}
-
-#[derive(Subcommand)]
-enum AppsCmd {
-    /// Install what is declared and missing; remove what is marked for removal.
-    Apply {
-        #[arg(long, value_enum)]
-        skip: Vec<apps::apply::Step>,
-    },
-    /// Report installed-but-undeclared and declared-but-missing apps.
-    Drift {
-        /// Use the registry only, not `winget export`.
-        #[arg(long)]
-        no_winget: bool,
-    },
-    /// The elevated half of `apply`'s MSI removals.
-    #[command(hide = true)]
-    MsiUninstall { products: Vec<String> },
-}
 
 /// The hash part of a store path (`/nix/store/<hash>-<name>`).
 pub fn store_path_hash(path: &str) -> Result<&str> {
@@ -222,6 +135,15 @@ fn run(cli: Cli, hub: Option<&hub::Hub>) -> Result<i32> {
     match cli.command {
         Cmd::Switch { dry_run, extra } => switch(&cfg, dry_run, extra),
         Cmd::Build { extra } if !native => unix::nh_verb(&cfg, "build", &extra),
+        // nh prints the difference from the running system after it builds.
+        Cmd::Diff { extra } if !native => unix::nh_verb(&cfg, "build", &extra),
+        Cmd::Diff { extra } => switch(&cfg, true, extra),
+        Cmd::Status => {
+            let path = hub::locate(generation_hub).ok().flatten();
+            let found = path.as_deref().zip(hub.map(|h| h.commands.len()));
+            status::status(&cfg, native, found)
+        }
+        Cmd::Edit { path } => status::edit(&cfg, path.as_deref()),
         Cmd::Update { inputs } => unix::update(&cfg, &inputs),
         Cmd::Upgrade { extra } => match unix::update(&cfg, &[])? {
             0 => switch(&cfg, false, extra),
@@ -298,7 +220,7 @@ fn run(cli: Cli, hub: Option<&hub::Hub>) -> Result<i32> {
                 cfg.cache = Some(config::Cache { url, public_keys: cache_key });
             }
             if cfg.host.is_some() && cfg.flake.is_some() {
-                cfg.installable()?;
+                cfg.check()?;
             }
             println!("Wrote {}", cfg.save()?.display());
             Ok(0)

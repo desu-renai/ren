@@ -55,9 +55,26 @@ ren is one config for NixOS, nix-darwin and native Windows. A user who knows
   elsewhere.
 - `apps` is Windows-only in effect (winget, MSI, the registry); elsewhere it
   should report "no applications declared" in the same form.
-- `update` and `upgrade` need `nix` on the machine, which Windows doesn't
-  have yet. Native Nix on Windows (evaluating the flake locally) is the
-  intended fix, not SSH.
+- `diff` prints nh's closure diff on Linux and macOS but the file-level
+  preview of a switch on Windows.
+- Windows generations made by evaluating (no `[ssh]` builder) hold text
+  only: nothing is built, so a configuration that needs a build (a compiled
+  app, a binary file) still needs the builder.
+
+## Nix on Windows
+
+ren uses Nix on the machine itself (`nix.exe` beside `ren.exe`, else on
+PATH): no SSH and no second machine. The flake's `nix-windows` package is
+Nix cross-built for Windows, plus a CA bundle (OpenSSL there does not
+read the Windows certificate store), with `nix/patches/nix-windows.patch`:
+
+- the evaluator writes a store path as `/C:\…`, the store as `C:\…`; both
+  are accepted as the same store path, in both directions;
+- a temporary directory in the store is not locked, as Windows has
+  byte-range locks on files only.
+
+Keep the patch small and Windows-only (`#ifdef _WIN32`), so it can go
+upstream. The `windows-native` check runs `ren switch` with it under Wine.
 
 ## Building and checking
 

@@ -1,1 +1,1 @@
-["activate", "apps", "build", "gc", "generations", "help", "hub", "init", "rollback", "switch", "update", "upgrade"]
+["activate", "apps", "build", "diff", "edit", "gc", "generations", "help", "hub", "init", "rollback", "status", "switch", "update", "upgrade"]

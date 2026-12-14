@@ -1,0 +1,126 @@
+--- a/src/libstore/store-api.cc
++++ b/src/libstore/store-api.cc
+@@ -27,6 +27,7 @@
+ 
+ #include <filesystem>
+ #include <array>
++#include <cctype>
+ 
+ #include <nlohmann/json.hpp>
+ 
+@@ -38,6 +39,18 @@
+ 
+ namespace nix {
+ 
++#ifdef _WIN32
++/* The evaluator keeps paths as `CanonPath`s, which always start with `/`,
++   so a store path there reads `/C:\nix\store/<hash>-<name>`. Drop that
++   slash before a drive letter, so such a string is the store path it names. */
++static std::string_view dropEvalRoot(std::string_view path)
++{
++    if (path.size() >= 3 && path[0] == '/' && std::isalpha(static_cast<unsigned char>(path[1])) && path[2] == ':')
++        path.remove_prefix(1);
++    return path;
++}
++#endif
++
+ void StoreConfig::anchor() {}
+ 
+ void InvalidPath::anchor() {}
+@@ -132,11 +145,17 @@
+ 
+ bool StoreDirConfig::isInStore(std::string_view path) const
+ {
++#ifdef _WIN32
++    path = dropEvalRoot(path);
++#endif
+     return isInDir(path, storeDir);
+ }
+ 
+ std::pair<StorePath, CanonPath> StoreDirConfig::toStorePath(std::string_view path) const
+ {
++#ifdef _WIN32
++    path = dropEvalRoot(path);
++#endif
+     if (!isInStore(path))
+         throw Error("path '%1%' is not in the Nix store", path);
+     auto slash = path.find('/', storeDir.size() + 1);
+--- a/src/libstore/store-dir-config.cc
++++ b/src/libstore/store-dir-config.cc
+@@ -4,10 +4,27 @@
+ #include "nix/store/derivations.hh"
+ #include "nix/store/globals.hh"
+ 
++#include <cctype>
++
+ namespace nix {
+ 
++#ifdef _WIN32
++/* The evaluator keeps paths as `CanonPath`s, which always start with `/`,
++   so a store path there reads `/C:\nix\store/<hash>-<name>`. Drop that
++   slash before a drive letter, so such a string is the store path it names. */
++static std::string_view dropEvalRoot(std::string_view path)
++{
++    if (path.size() >= 3 && path[0] == '/' && std::isalpha(static_cast<unsigned char>(path[1])) && path[2] == ':')
++        path.remove_prefix(1);
++    return path;
++}
++#endif
++
+ StorePath StoreDirConfig::parseStorePath(std::string_view path) const
+ {
++#ifdef _WIN32
++    path = dropEvalRoot(path);
++#endif
+     if (path.empty())
+         throw BadStorePath("empty path is not a valid store path");
+     // On Windows, `/nix/store` is not a canonical path. More broadly it
+@@ -35,6 +52,9 @@
+ {
+     /* Just for reporting the full string in case of an error. */
+     const std::string_view original = path;
++#ifdef _WIN32
++    path = dropEvalRoot(path);
++#endif
+ 
+     if (!path.starts_with(storeDir))
+         throw BadStorePath("path '%s' is not in the Nix store", original);
+--- a/src/libexpr/eval.cc
++++ b/src/libexpr/eval.cc
+@@ -35,6 +35,7 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cstdlib>
++#include <cctype>
+ #include <exception>
+ #include <iostream>
+ #include <sstream>
+@@ -2666,6 +2667,12 @@
+             if (effective.type() == nPath)
+                 return effective.path();
+             auto path = coerceToString(pos, effective, context, errorCtx, false, false, true).toOwned();
++#ifdef _WIN32
++            /* A Windows store path (`C:\nix\store/…`) as the evaluator's `CanonPath`
++               of it (`/C:\nix\store/…`), the form the store is mounted under. */
++            if (path.size() >= 2 && std::isalpha(static_cast<unsigned char>(path[0])) && path[1] == ':')
++                path = "/" + path;
++#endif
+             if (path == "" || path[0] != '/')
+                 error<EvalError>("string '%1%' doesn't represent an absolute path", path)
+                     .withTrace(pos, errorCtx)
+--- a/src/libstore/local-store.cc
++++ b/src/libstore/local-store.cc
+@@ -1447,7 +1447,13 @@
+             continue;
+         }
+         tmpDirFd = std::move(tmpDirFdOrError).value();
++#ifdef _WIN32
++        /* Windows has byte-range locks on files only (`LockFileEx` fails on a
++           directory handle), so the directory cannot carry this lock. */
++        lockedByUs = true;
++#else
+         lockedByUs = lockFile(tmpDirFd.get(), ltWrite, true);
++#endif
+     } while (!pathExists(tmpDirFn) || !lockedByUs);
+     return {tmpDirFn, std::move(tmpDirFd)};
+ }

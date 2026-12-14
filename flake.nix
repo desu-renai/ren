@@ -83,11 +83,23 @@
             depsBuildBuild = [ mingw.stdenv.cc ];
             # The exe carries no build or store path (panic locations included).
             preConfigure = ''
-              export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=ren --remap-path-prefix=${cargoVendorDir}=crates -L native=${mingw.windows.pthreads}/lib"
+              export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="--remap-path-prefix=$NIX_BUILD_TOP=ren --remap-path-prefix=${cargoVendorDir}=crates --remap-path-prefix=${toolchain}=rust -L native=${mingw.windows.pthreads}/lib"
             '';
           };
           windowsDeps = craneLib.buildDepsOnly (windowsArgs // { doCheck = false; });
           wine = pkgs.wineWow64Packages.minimal;
+
+          # Nix for Windows (MinGW), so ren evaluates the flake on the machine
+          # itself. Patched where its evaluator's `/C:\…` paths miss the store.
+          nixWindows = mingw.nixVersions.nix_2_36.appendPatches [
+            ./nix/patches/nix-windows.patch
+          ];
+          nixWindowsDir = pkgs.runCommand "nix-windows-${nixWindows.version}" { } ''
+            mkdir -p $out
+            cp -rL ${nixWindows}/bin/. $out/
+            # OpenSSL on Windows does not read the system certificate store.
+            cp ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $out/
+          '';
 
           # What cargo-xwin drives for the MSVC target, unwrapped: Nix's cc wrapper
           # would add host flags (-fPIC, Linux includes) to clang-cl's command line.
@@ -110,6 +122,9 @@
             );
           }
           // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # nix.exe and the DLLs it loads, as plain files: a folder to put on
+            # Windows (ren looks for nix.exe on PATH and beside ren.exe).
+            nix-windows = nixWindowsDir;
             # ren.exe for native Windows.
             ren-windows = craneLib.buildPackage (
               windowsArgs
@@ -119,7 +134,7 @@
                 dontStrip = true;
                 allowedReferences = [ ];
                 postInstall = ''
-                  if grep -a -o -E '(/nix/store|/build/|/home/|/Users/|/tmp/)[[:alnum:]_./+-]*' $out/bin/ren.exe | sort -u | grep .; then
+                  if grep -a -o -E '(/nix/store/[0-9a-z]{32}|/build/|/home/|/Users/|/tmp/)[[:alnum:]_./+-]*' $out/bin/ren.exe | sort -u | grep .; then
                     echo "ren.exe embeds build paths" >&2
                     exit 1
                   fi
@@ -228,6 +243,34 @@
               '';
           }
           // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # ren.exe and nix-windows under Wine, no builder: `ren switch` evaluates
+            # nix/tests/windows-flake.nix with native Nix and activates the result.
+            windows-native =
+              pkgs.runCommand "ren-windows-native"
+                {
+                  nativeBuildInputs = [ wine ];
+                }
+                ''
+                  export HOME=$TMPDIR WINEPREFIX=$TMPDIR/wine WINEDEBUG=-all
+                  # What the sandbox sets for Unix Nix; a Windows session has none of it.
+                  unset NIX_STORE NIX_STORE_DIR NIX_SSL_CERT_FILE SSL_CERT_FILE
+                  wineboot --init >/dev/null 2>&1 || true
+                  c=$WINEPREFIX/drive_c
+                  mkdir -p $c/ren $c/cfg
+                  cp -r ${nixWindowsDir}/. ${
+                    self.packages.${pkgs.stdenv.hostPlatform.system}.ren-windows
+                  }/bin/ren.exe $c/ren/
+                  chmod -R u+w $c/ren
+                  cp ${./nix/tests/windows-flake.nix} $c/cfg/flake.nix
+                  ren() { wine 'C:\ren\ren.exe' "$@" 2>&1 | tee -a $TMPDIR/log; return ''${PIPESTATUS[0]}; }
+                  ren init --host desktop --flake 'C:\cfg'
+                  ren switch
+                  settings=$(find $c/users -path '*/AppData/Roaming/Zed/settings.json')
+                  grep -q '"theme":"One Dark"' "$settings"
+                  ren switch | grep -q 'Unchanged: generation 1'
+                  ren status | grep -q 'generation 1'
+                  touch $out
+                '';
             # Where the Windows code (registry, UAC, NTFS restore) actually compiles.
             clippy-windows = craneLib.cargoClippy (
               windowsArgs

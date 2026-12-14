@@ -51,6 +51,12 @@ pub fn error(text: &str) {
     eprintln!("{} {text}", paint(theme().error, "error:"));
 }
 
+/// `  key            value`, the key in the accent style.
+pub fn field(key: &str, value: &str) {
+    let t = theme();
+    println!("  {}  {}", paint(t.accent, &format!("{key:14}")), value);
+}
+
 /// `ren hub`: the title and every hub command, by group.
 pub fn hub(hub: &Hub) {
     let t = theme();
