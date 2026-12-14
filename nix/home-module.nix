@@ -187,10 +187,12 @@ in
         let
           file = (pkgs.formats.toml { }).generate "ren-config.toml" cfg.settings;
         in
-        if isDarwin then
-          { home.file."Library/Application Support/ren/config.toml".source = file; }
-        else
-          { xdg.configFile."ren/config.toml".source = file; }
+        # mkIf, not `if`: which options this sets must not depend on pkgs,
+        # which Home Manager takes from config (infinite recursion otherwise).
+        lib.mkMerge [
+          (lib.mkIf isDarwin { home.file."Library/Application Support/ren/config.toml".source = file; })
+          (lib.mkIf (!isDarwin) { xdg.configFile."ren/config.toml".source = file; })
+        ]
       ))
     ]
   );
