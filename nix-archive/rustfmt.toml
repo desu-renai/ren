@@ -1,0 +1,2 @@
+# rustfmt's defaults, as upstream uses them; this file stops rustfmt from
+# finding ren's rustfmt.toml in the directory above.
